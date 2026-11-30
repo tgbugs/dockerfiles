@@ -1801,7 +1801,6 @@ dev-haskell/hxt::haskell
 dev-haskell/polyparse::haskell
 dev-haskell/temporary::haskell
 dev-haskell/wl-pprint-text::haskell
-<media-gfx/imagemagick-7::gentoo  # needed for dynapad until we can port to 7
 #+end_src
 
 Transient workarounds for specific versions.
@@ -2488,8 +2487,6 @@ EGIT_OVERRIDE_BRANCH_OPEN_PHYSIOLOGY_OPEN_PHYSIOLOGY_VIEWER=fix-wrapper
 
 **** mask
 #+begin_src conf :tangle ./docker-profile/base/docker-profile/profiles/tgbugs/package.mask
-# dynapad
->=media-gfx/imagemagick-7
 # no dbus
 >=dev-libs/atk-2.40
 #+end_src
