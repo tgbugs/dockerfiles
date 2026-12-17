@@ -7369,7 +7369,33 @@ dev-db/pguri
 #+end_src
 
 *** file
+The interlex ui (https://github.com/MetaCell/interlex) is a static
+single page app so it is built in a throwaway node stage and only the
+contents of =dist/= are copied into the image, nothing from the node
+image itself lands in =tgbugs/musl:interlex=. nginx serves it from
+=/usr/share/interlex-ui= on its own server name, see the
+=&nginx-ui-host-conf= block in =interlex/docs/config.example.org=.
+
+The ui source is fetched with =ADD= from git so that buildkit resolves
+=INTERLEX_UI_REF= on every build, new commits on the branch invalidate
+the cache for the ui stage without needing to bump anything. Set
+=--build-arg INTERLEX_UI_REF= to a tag or commit to pin it.
+
+=VITE_SCICRUNCH_API_KEY= is deliberately left unset, this image is
+public and the key would be baked into the js. nginx adds the key
+server side when it proxies =/api/elasticsearch=.
+
 #+begin_src dockerfile :tangle ./musl/interlex/Dockerfile
+FROM docker.io/library/node:22-alpine AS interlex-ui
+
+ARG INTERLEX_UI_REPO=https://github.com/MetaCell/interlex.git
+ARG INTERLEX_UI_REF=release/1.0.0
+
+WORKDIR /build
+ADD ${INTERLEX_UI_REPO}#${INTERLEX_UI_REF} /build
+RUN yarn install --frozen-lockfile --non-interactive \
+&& yarn build
+
 FROM tgbugs/musl:binpkg-only
 
 <<&build-world-common>>
@@ -7378,6 +7404,8 @@ FROM tgbugs/musl:binpkg-only
 RUN echo 0
 RUN --mount=from=tgbugs/repos:latest,source=/var/db/repos,target=/var/db/repos,rw \
 emerge -q interlex
+
+COPY --from=interlex-ui /build/dist /usr/share/interlex-ui
 
 ADD gunicorn.conf /etc/python-exec/gunicorn.conf
 ADD vimrc.local /etc/vim/vimrc.local
@@ -7410,6 +7438,7 @@ cp ${cfg}/server-confd /etc/conf.d/interlex
 cp ${cfg}/worker-confd /etc/conf.d/interlex-es-index
 cp ${cfg}/nginx.conf   /etc/nginx/nginx.conf
 cp ${cfg}/uri.*.conf   /etc/nginx/conf.d/
+[ -f ${cfg}/interlex-ui.conf ] && cp ${cfg}/interlex-ui.conf /etc/nginx/conf.d/
 
 [ -d /var/lib/interlex/.config ]            || { mkdir /var/lib/interlex/.config; chmod 0700 /var/lib/interlex/.config; }
 [ -d /var/lib/interlex/.config/interlex ]   ||   mkdir /var/lib/interlex/.config/interlex
@@ -7427,6 +7456,7 @@ umask 0077
 [ -f ${cfg}/.mypass-interlex -a ! -f ${myp} ]      && cp ${cfg}/.mypass-interlex ${myp}
 [ -f ${cfg}/secrets-interlex.sxpr -a ! -f ${sec} ] && cp ${cfg}/secrets-interlex.sxpr ${sec}
 [ -f ${cfg}/user-config.yaml -a ! -f  ${ucf} ]     && cp ${cfg}/user-config.yaml ${ucf}
+[ -f ${cfg}/interlex-ui-secrets.conf ]             && cp ${cfg}/interlex-ui-secrets.conf /etc/nginx/interlex-ui-secrets.conf
 umask ${_oum}
 
 paths=(
@@ -7456,8 +7486,10 @@ touch /run/openrc/softlevel
 
 /etc/entrypoints/config.sh
 
-profile_hostname=$(basename $(ls /etc/nginx/conf.d/uri.*.conf 2>/dev/null | head -n1) | sed 's/.conf$//')
-[ -n "${profile_hostname}" ] && {
+# every host that nginx expects a cert for, not just the uri.*.conf host, otherwise a
+# missing cert for the ui host would keep nginx and thus the whole api from starting
+profile_hostnames=$(sed -n 's,^[[:space:]]*ssl_certificate[[:space:]]\+/etc/letsencrypt/live/\([^/]\+\)/.*$,\1,p' /etc/nginx/conf.d/*.conf 2>/dev/null | sort -u)
+for profile_hostname in ${profile_hostnames}; do
 [ -d /etc/letsencrypt/live/${profile_hostname} ] || {
     # testing
     arc=/etc/letsencrypt/archive/${profile_hostname}
@@ -7494,7 +7526,7 @@ key_type = ecdsa
 EOF
 
 }
-}
+done
 #+end_src
 **** default
 #+header: :shebang "#!/usr/bin/env bash"
