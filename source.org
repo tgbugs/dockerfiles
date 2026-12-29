@@ -272,6 +272,7 @@ bin/*
 helper-repos/*
 portage-ssh/*
 retfile/*
+scratch/*
 #+end_src
 * Ops
 ** CLI
@@ -7366,6 +7367,327 @@ dev-db/pguri
 ** interlex
 *** run
 *** test
+#+name: &cfg-dev-test-repo
+: ~/git/interlex
+
+#+name: &ilx-gen-test-secrets
+#+begin_src python :tangle ./bin/gen-test-secrets.py :mkdirp yes
+import os, tempfile
+from interlex.auth import gen_key
+from orthauth.utils import sxpr_to_python, python_to_sxpr
+sf = os.environ['SECRETS_FILE']
+blob = sxpr_to_python(open(sf).read()) if os.path.exists(sf) else {}
+ilx = blob.setdefault('interlex', {})
+api = ilx.setdefault('api', {}).setdefault('tgbugs', {})
+changed = False
+if 'test' not in api:
+    api['test'] = gen_key('p')
+    changed = True
+if 'test-test' not in api:
+    api['test-test'] = gen_key('p')
+    changed = True
+if changed:
+    # write via a mkstemp file (unique name, created 0600) and rename
+    # it over sf: writing sf directly and chmodding after leaves a
+    # window where another user could read the secrets
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(sf) or '.',
+                               prefix='.secrets-', suffix='.tmp')
+    with os.fdopen(fd, 'w') as f:
+        f.write(python_to_sxpr(blob))
+    os.replace(tmp, sf)
+    print('generated test api key secrets')
+#+end_src
+
+#+name: &test-musl-interlex
+#+begin_src screen
+# usage: test-interlex.sh [--cleanup | --only-cleanup | --image-only] [all | pytest | web | worker]
+# --image-only: do not mount the local interlex checkout into any
+# container; test the installed image as built. The default mounts
+# the checkout over the installed package, sql, test, resources,
+# docs and rc file, so uninstalled edits are exercised.
+section=
+do_cleanup=
+only_cleanup=
+image_only=
+for arg in "$@"; do
+  case "${arg}" in
+    --cleanup) do_cleanup=1 ;;
+    --only-cleanup) only_cleanup=1 ;;
+    --image-only) image_only=1 ;;
+    -*) echo "test-interlex.sh: unknown option ${arg}" >&2; exit 1 ;;
+    ,*) if [ -z "${section}" ]; then section="${arg}"; fi ;;
+  esac
+done
+section=${section:-all}
+repo=<<&cfg-dev-test-repo()>>
+if [ ! -f "${repo}/docs/config.example.org" ]; then
+  echo "no interlex checkout with the test profile at ${repo}; edit &cfg-dev-test-repo in source.org" >&2
+  exit 1
+fi
+workdir=scratch
+real_config="${workdir}/config.org"
+
+ilx_cfg_ref() {
+  # resolve a named org-babel reference from the staged config.org
+  emacs --batch --eval "(require 'org)" \
+    --eval '(progn (with-temp-buffer (insert-file-contents (pop argv)) (org-mode) (princ (org-babel-ref-resolve (pop argv)))))' \
+    "${real_config}" "$1"
+}
+
+cleanup_sidecars() {
+  docker info >/dev/null 2>&1 || { echo "test-interlex.sh: docker daemon unreachable" >&2; return 1; }
+  rc=0
+  for name in ilx-test-postgres ilx-test-elasticsearch; do
+    if docker inspect "${name}" >/dev/null 2>&1; then
+      docker rm -f "${name}" || rc=1
+    fi
+  done
+  if docker network inspect ${_test_network} >/dev/null 2>&1; then
+    docker network rm ${_test_network} || rc=1
+  fi
+  return "${rc}"
+}
+
+ilx_auth_get () {
+  docker run --rm \
+    -v "${_entrypoints}:/etc/entrypoints" \
+    -v "${config_dir}:/root/ilx-config" \
+    ${_test_repo:+$(ilx_sitepkgs_mounts ${_test_repo})} \
+    --entrypoint sh tgbugs/musl:interlex -c \
+    "/etc/entrypoints/config.sh && runuser -u interlex -- python -c \"from interlex.config import auth; print(auth.get('${1}'))\""
+}
+
+ilx_db_ok () {
+  docker exec ilx-test-postgres sh -c '
+install -m 600 /root/.pgpass-interlex /tmp/.pgpass-probe &&
+PGPASSFILE=/tmp/.pgpass-probe psql --no-password -h postgres -U interlex-user -d "$1" -tAc "SELECT 1" >/dev/null 2>&1;
+rc=$?; rm -f /tmp/.pgpass-probe; exit ${rc}' _ "$1"
+}
+
+mkdir -p "${workdir}"
+cp "${repo}/docs/config.example.org" "${real_config}"
+sed -i 's/^\*\* COMMENT test$/\*\* test/' "${real_config}"
+# drop the ssl_dhparam lines from the staged config (the test
+# profile has no dhparam)
+sed -i '/ssl_dhparam/d' "${real_config}"
+_test_network=$(ilx_cfg_ref '&cfg-test-network')
+[ -n "${_test_network}" ] || { echo "could not resolve &cfg-test-network from ${real_config}" >&2; exit 1; }
+if [ -n "${only_cleanup}" ] || [ -n "${do_cleanup}" ]; then
+  cleanup_sidecars || exit $?
+  if [ -n "${only_cleanup}" ]; then
+    exit 0
+  fi
+fi
+# tangle config files (bootstrap: produces ./test/ilx-setup-0-orch.sh)
+emacs --batch --eval "(require 'org)" \
+  --eval '(setq-default buffer-file-coding-system (quote utf-8-unix))' \
+  --eval '(org-babel-tangle-file (pop argv))' "${real_config}"
+# generate test secrets for the test setup only: stage the tangled
+# gen-test-secrets.py into the test config dir and run it (real
+# setup processes have an equivalent step done by an operator)
+cp "$(pwd)/bin/gen-test-secrets.py" "${workdir}/test/config/gen-test-secrets.py"
+docker run --rm -v "$(pwd)/${workdir}/test/config:/config" -e SECRETS_FILE=/config/secrets-interlex.sxpr --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
+# run the canonical &ilx-setup-0-orch (pull, tangle, resolve profile)
+# rather than duplicating it here; the
+# block expects to run from the directory holding config.org
+PS1=${PS1:-\$ }
+pushd "${workdir}" >/dev/null && source ./test/ilx-setup-0-orch.sh
+popd >/dev/null
+config_dir=$(realpath "${workdir}/test/config")
+# fill in the staged test config
+test_pg_password=$(ilx_cfg_ref '&cfg-test-pg-password')
+[ -n "${test_pg_password}" ] || { echo "could not resolve &cfg-test-pg-password from ${real_config}" >&2; exit 1; }
+## pgpass interlex-user password
+sed -i "s/interlex-user:TODO/interlex-user:${test_pg_password}/" "${config_dir}/.pgpass-interlex"
+source "${workdir}/test/workflow-funs-ilx.sh"
+# set _entrypoints so they are mounted by docker-run-ilx-* functions
+_entrypoints=$(pwd)/musl/interlex/entrypoints
+# --image-only leaves _test_repo unset: the ${x:+...} guards on
+# ilx_sitepkgs_mounts then skip the host-checkout shadow mounts
+_test_repo=""; [ -n "${image_only}" ] || _test_repo="${repo}"
+docker network inspect ${_test_network} >/dev/null 2>&1 || docker network create ${_test_network}
+pg_running=$(docker inspect -f '{{.State.Running}}' ilx-test-postgres 2>/dev/null || true)
+if [ "${pg_running}" = "true" ]; then
+  echo "sidecar postgres: already running, reusing"
+elif [ -n "${pg_running}" ]; then
+  echo "sidecar postgres: present but stopped, starting"
+  docker start ilx-test-postgres
+fi
+{ pg_ready=; for i in $(seq 1 60); do
+    docker exec ilx-test-postgres psql -U postgres -tAc 'SELECT 1' >/dev/null 2>&1 && { pg_ready=1; break; };
+    sleep 1;
+  done; }
+[ -n "${pg_ready}" ] || { echo "postgres did not become ready" >&2; exit 1; }
+ilx_main_db=$(ilx_auth_get 'db-database')
+ilx_test_db=$(ilx_auth_get 'test-database')
+[ -n "${ilx_main_db}" ] && [ -n "${ilx_test_db}" ] && [ "${ilx_main_db}" != "None" ] && [ "${ilx_test_db}" != "None" ] || { echo "could not resolve db-database / test-database from config" >&2; exit 1; }
+es_running=$(docker inspect -f '{{.State.Running}}' ilx-test-elasticsearch 2>/dev/null || true)
+if [ "${es_running}" = "true" ]; then
+  echo "sidecar elasticsearch: already running, reusing"
+elif [ -n "${es_running}" ]; then
+  echo "sidecar elasticsearch: present but stopped, starting"
+  docker start ilx-test-elasticsearch
+else
+  docker run -d --name ilx-test-elasticsearch --network ${_test_network} --network-alias elasticsearch \
+    -e discovery.type=single-node \
+    -e xpack.security.enabled=false \
+    -e xpack.security.enrollment.enabled=false \
+    -e cluster.routing.allocation.disk.threshold_enabled=false docker.elastic.co/elasticsearch/elasticsearch:9.5.1
+fi
+# ES takes a while to listen on 9200; poll its health endpoint so
+# pytest/worker do not get connection refused on first run.
+{ ready=; for i in $(seq 1 90); do
+    docker exec ilx-test-elasticsearch curl -sf -o /dev/null "http://localhost:9200/_cluster/health" && { ready=1; break; };
+    sleep 1;
+  done; }
+[ -n "${ready}" ] || { echo "elasticsearch did not become ready on 9200" >&2; exit 1; }
+
+es_index=$(ilx_auth_get 'es-prod-index')
+[ -n "${es_index}" ] && [ "${es_index}" != "None" ] || { echo "could not resolve es-prod-index from config" >&2; exit 1; }
+
+# Run &ilx-setup-3-orch non-interactively (pgpass/secrets from the
+# environment; admin identity from the staged config.org). When the
+# databases are already provisioned, skip it and provision the ES
+# index here instead: setup-es --create refuses an existing index,
+# so only provision when absent.
+if ! { ilx_db_ok "${ilx_main_db}" && ilx_db_ok "${ilx_test_db}"; }; then
+  echo "sidecar postgres: databases not provisioned; running &ilx-setup-3-orch non-interactively"
+  export ILX_FORTEST=1 ILX_PGPASS="${config_dir}/.pgpass-test" ILX_SEC_PATH="${config_dir}/secrets-interlex.sxpr"
+  pushd "${workdir}" >/dev/null && source ./test/ilx-setup-3-orch.sh
+  popd >/dev/null
+  unset ILX_FORTEST ILX_PGPASS ILX_SEC_PATH
+else
+  have_index=$(docker exec ilx-test-elasticsearch curl -s "http://localhost:9200/_cat/indices/${es_index}?h=index" 2>/dev/null || true)
+  if [ "${have_index}" != "${es_index}" ]; then
+    docker-run-ilx-setup-es "${config_dir}" "${config_dir}/.pgpass-test"
+  fi
+fi
+
+# Seed base curies in both databases, as &ilx-setup-4-host does via
+# docker-run-ilx-curies; the web and pytest sections expand curies
+# such as owl: and need them present. curies.sh is a profile-host
+# entrypoint, so run it directly on the test network with the staged
+# config mounted.
+docker run \
+${_entrypoints:+-v ${_entrypoints}:/etc/entrypoints} \
+${_test_network:+--network ${_test_network}} \
+-v ${config_dir}:/root/ilx-config \
+${_test_repo:+$(ilx_sitepkgs_mounts ${_test_repo})} \
+--entrypoint /etc/entrypoints/curies.sh \
+--rm \
+tgbugs/musl:interlex
+
+docker-run-ilx-test-local "${config_dir}" "${_test_repo}" "${section}"
+#+end_src
+
+#+name: &interlex-test-script
+#+begin_src bash :tangle ./bin/test-interlex.sh :mkdirp yes :noweb yes :shebang "#!/usr/bin/env bash"
+set -euo pipefail
+export MSYS_NO_PATHCONV=1
+<<&test-musl-interlex>>
+#+end_src
+
+#+name: &pgpass-field
+#+begin_src bash :noweb yes
+pgpass_field () {
+  local _host="${INTERLEX_DB_HOST}" _db="${INTERLEX_DATABASE}" _user="${1}"
+  local _line _rest _field _fields
+  while IFS= read -r _line || [ -n "${_line}" ]; do
+    _line="${_line%$'\r'}"  # tolerate CRLF pgpass files
+    case "${_line}" in ''|'#'*) continue ;; esac
+    _rest="${_line}"; _fields=()
+    while [ -n "${_rest}" ]; do
+      _field=""
+      while [ -n "${_rest}" ]; do
+        case "${_rest}" in
+          \\:* ) _field+=":"; _rest="${_rest#\\:}" ;;
+          \\\\* ) _field+='\' ; _rest="${_rest#\\\\}" ;;
+          :*) break ;;
+          *)  _field+="${_rest%"${_rest#?}"}"; _rest="${_rest#?}" ;;
+        esac
+      done
+      _fields+=("${_field}")
+      _rest="${_rest#:}"
+    done
+    if [ "${#_fields[@]}" -ge 5 ] && [ "${_fields[3]}" = "${_user}" ] &&
+       { [ "${_fields[0]}" = "${_host}" ] || [ "${_fields[0]}" = '*' ]; } &&
+       { [ "${_fields[1]}" = "${INTERLEX_DB_PORT}" ] || [ "${_fields[1]}" = '*' ]; } &&
+       { [ "${_fields[2]}" = "${_db}" ] || [ "${_fields[2]}" = '*' ]; }; then
+      printf '%s' "${_fields[4]}"
+      return 0
+    fi
+  done < "${PGPASS}"
+  return 0  # no entry: empty value, callers treat it as missing
+}
+#+end_src
+
+#+name: &interlex-postgres-setup
+#+begin_src bash :tangle ./bin/interlex-postgres-setup.sh :mkdirp yes :noweb yes :shebang "#!/bin/bash"
+# test-only postgres bootstrap for the ilx-test-postgres sidecar.
+# test-only auth posture: local socket is trust (the server only ever
+# runs inside this container, and the runuser probes need it), network
+# clients require scram-sha-256.  data lives in the container's
+# writable layer, so removing the sidecar wipes it -- the harness's
+# ilx_db_ok gate re-provisions on the next run.
+#
+# pg_ctl is driven directly instead of the OpenRC init script: OpenRC
+# state (and the socket/pidfile) persist in the writable layer across
+# container restarts, so the init script's start reports "already
+# started" and no-ops even though no server is running.  stale
+# pidfile/socket files are cleared first for the same reason.
+set -eu
+
+PGVER=$(eselect postgresql show)
+PGDATA_DIR=/var/lib/postgresql/${PGVER}/data
+INITDB=/usr/lib/postgresql-${PGVER}/bin/initdb
+PG_CTL=/usr/lib/postgresql-${PGVER}/bin/pg_ctl
+
+if [ ! -f "${PGDATA_DIR}/PG_VERSION" ]; then
+  runuser -u postgres -- "${INITDB}" -D "${PGDATA_DIR}" --locale=en_US.UTF-8 --auth-local=trust --auth-host=scram-sha-256
+fi
+
+grep -qF "listen_addresses = '*'" "${PGDATA_DIR}/postgresql.conf" || printf "listen_addresses = '*'\n" >> "${PGDATA_DIR}/postgresql.conf"
+grep -q '^host all all 0\.0\.0\.0/0 scram-sha-256' "${PGDATA_DIR}/pg_hba.conf" || printf 'host all all 0.0.0.0/0 scram-sha-256\n' >> "${PGDATA_DIR}/pg_hba.conf"
+grep -q '^host all all ::/0 scram-sha-256' "${PGDATA_DIR}/pg_hba.conf" || printf 'host all all ::/0 scram-sha-256\n' >> "${PGDATA_DIR}/pg_hba.conf"
+
+rm -f "${PGDATA_DIR}/postmaster.pid" /var/run/postgresql/.s.PGSQL.*
+mkdir -p /var/run/postgresql
+chown root:postgres /var/run/postgresql
+chmod 1775 /var/run/postgresql
+runuser -u postgres -- "${PG_CTL}" start -s -w -t 60 -l "${PGDATA_DIR}/postmaster.log" -D "${PGDATA_DIR}"
+
+# pg_ctl -w waits for readiness; keep a psql probe before the
+# ALTER USER below.
+ready=
+for i in $(seq 1 60); do
+  if runuser -u postgres -- psql -tAc 'SELECT 1' >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+[ -n "${ready}" ] || { echo "postgres did not become ready" >&2; exit 1; }
+
+# Sync the postgres role password from the mounted pgpass (shared
+# pgpass_field parser, as in passwords.sh). Never put the password on
+# the command line: feed it to psql as a \set variable on stdin, then
+# substitute it with :'pw', which psql quotes as a string literal.
+# The \set value needs backslashes and single quotes doubled (its own
+# escaping, distinct from SQL's).
+INTERLEX_DB_HOST=postgres
+INTERLEX_DB_PORT=5432
+INTERLEX_DATABASE=postgres
+PGPASS=/root/.pgpass-interlex
+<<&pgpass-field>>
+pw=$(pgpass_field postgres)
+[ -n "${pw}" ] || { echo "no postgres password in /root/.pgpass-interlex" >&2; exit 1; }
+esc=$(printf '%s' "${pw}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")
+printf "\\set pw '%s'\nALTER USER postgres PASSWORD :'pw';\n" "${esc}" | runuser -u postgres -- psql -v ON_ERROR_STOP=on -q
+
+tail -f /dev/null
+#+end_src
+
+
 *** build
 #+name: &musl-build-interlex
 #+begin_src screen
@@ -7418,9 +7740,9 @@ cp ${cfg}/worker-confd /etc/conf.d/interlex-es-index
 # 0600 root and cp preserves that, so make them readable by interlex
 chown interlex:interlex /etc/conf.d/interlex /etc/conf.d/interlex-es-index
 cp ${cfg}/nginx.conf   /etc/nginx/nginx.conf
-# stage the profile's nginx site conf; prod's is uri.<host>.conf but the
-# test profile's is <host>.conf (localhost), so copy every *.conf here
-# except nginx.conf (which has its own destination above).
+# Stage the profile's nginx site conf(s): every *.conf except
+# nginx.conf (handled above); the test profile's is <host>.conf,
+# prod's uri.<host>.conf.
 for siteconf in ${cfg}/*.conf; do
     [ -e "${siteconf}" ] || continue
     [ "$(basename "${siteconf}")" = "nginx.conf" ] && continue
@@ -8156,7 +8478,7 @@ if __name__ == '__main__':
 **** passwords
 Run on orchestrator since needs postgres pass.
 #+header: :shebang "#!/usr/bin/env bash"
-#+begin_src bash :tangle ./musl/interlex/entrypoints/passwords.sh :mkdirp yes
+#+begin_src bash :tangle ./musl/interlex/entrypoints/passwords.sh :mkdirp yes :noweb yes
 set -e
 /etc/entrypoints/config.sh
 
@@ -8199,36 +8521,7 @@ export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-5}"
 # takes the first matching line, like libpq.
 PGPASS=/var/lib/interlex/.pgpass
 [ -f "${PGPASS}" ] || { echo "passwords.sh: missing pgpass ${PGPASS}" >&2; exit 1; }
-pgpass_field () {
-  local _host="${INTERLEX_DB_HOST}" _db="${INTERLEX_DATABASE}" _user="${1}"
-  local _line _rest _field _fields
-  while IFS= read -r _line || [ -n "${_line}" ]; do
-    _line="${_line%$'\r'}"  # tolerate CRLF pgpass files
-    case "${_line}" in ''|'#'*) continue ;; esac
-    _rest="${_line}"; _fields=()
-    while [ -n "${_rest}" ]; do
-      _field=""
-      while [ -n "${_rest}" ]; do
-        case "${_rest}" in
-          \\:* ) _field+=":"; _rest="${_rest#\\:}" ;;
-          \\\\* ) _field+='\' ; _rest="${_rest#\\\\}" ;;
-          :*) break ;;
-          *)  _field+="${_rest%"${_rest#?}"}"; _rest="${_rest#?}" ;;
-        esac
-      done
-      _fields+=("${_field}")
-      _rest="${_rest#:}"
-    done
-    if [ "${#_fields[@]}" -ge 5 ] && [ "${_fields[3]}" = "${_user}" ] &&
-       { [ "${_fields[0]}" = "${_host}" ] || [ "${_fields[0]}" = '*' ]; } &&
-       { [ "${_fields[1]}" = "${INTERLEX_DB_PORT}" ] || [ "${_fields[1]}" = '*' ]; } &&
-       { [ "${_fields[2]}" = "${_db}" ] || [ "${_fields[2]}" = '*' ]; }; then
-      printf '%s' "${_fields[4]}"
-      return 0
-    fi
-  done < "${PGPASS}"
-  return 0  # no entry: empty value, callers treat it as missing
-}
+<<&pgpass-field>>
 
 # Escaping helpers.  esc_set is for psql \set values (backslashes and
 # single quotes doubled, its own escaping, distinct from SQL's);
@@ -8595,6 +8888,7 @@ auth-stores:
     path: ~/.config/orthauth/secrets.sxpr
 auth-variables:
   email-verify: false
+  orcid-mock: true
   interlex-api-key:
     path: interlex api tgbugs test
   test-api-user: tgbugs
