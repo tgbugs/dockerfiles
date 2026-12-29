@@ -1816,11 +1816,16 @@ dev-scheme/racket::tgbugs-overlay cs bc cgc
 
 Workaround for missing pypy3 support in newer versions of various python libraries.
 #+begin_src conf :tangle ./docker-profile/base/package.use.pypy
+dev-python/cloudpickle -python_targets_pypy3_11
 dev-python/flake8 -python_targets_pypy3_11
 dev-python/ipykernel -python_targets_pypy3_11
+dev-python/joblib -python_targets_pypy3_11
+dev-python/jupyter-client -python_targets_pypy3_11
 dev-python/jupyter-core -python_targets_pypy3_11
+dev-python/loky -python_targets_pypy3_11
 dev-python/matplotlib-inline -python_targets_pypy3_11
 dev-python/mccabe -python_targets_pypy3_11
+dev-python/nbclient -python_targets_pypy3_11
 dev-python/nbconvert -python_targets_pypy3_11
 dev-python/nbformat -python_targets_pypy3_11
 dev-python/pyflakes -python_targets_pypy3_11
@@ -2678,6 +2683,7 @@ elogind
 # allow pypy3 as a python target
 -python_targets_pypy3
 -python_targets_pypy3_11
+-python_targets_pypy3_12
 #+end_src
 **** x/
 intentionally empty
@@ -3062,7 +3068,7 @@ FIXME this is almost certainly not going to produce what we want
 because =+pypy3= doesn't just append to existing in the same way that
 =-*= removes all existing.
 #+begin_src conf :tangle ./docker-profile/pypy3/docker-profile/profiles/tgbugs/pypy3/package.use
-*/* PYTHON_TARGETS: +pypy3_11
+*/* PYTHON_TARGETS: +pypy3_11 +pypy3_12
 #+end_src
 ** static
 *** build
@@ -3618,8 +3624,8 @@ docker build \
 
 #+name: &run-user-noskel
 #+begin_src bash :eval never
-groupadd -g ${UID} ${USER_NAME} \
-&& useradd -M -u ${UID} -g ${UID} ${USER_NAME}
+groupadd -g ${NUID} ${USER_NAME} \
+&& useradd -M -u ${NUID} -g ${NUID} ${USER_NAME}
 #+end_src
 
 
@@ -3629,7 +3635,7 @@ layering on top of the image we build below.
 
 #+name: &musl-file-user-base
 #+begin_src dockerfile
-ARG UID=1000
+ARG NUID=1000
 ARG USER_NAME=user
 
 RUN \
@@ -3648,18 +3654,18 @@ ENV PATH="/home/${USER_NAME}/.local/bin:${PATH}"
 =groupadd= and =useradd= mean that this needs to be built from a gentoo image.
 #+name: &user-skel-common
 #+begin_src dockerfile
-ARG UID=1000
+ARG NUID=1000
 ARG USER_NAME=user
 
 RUN \
-groupadd -g ${UID} ${USER_NAME} \
-&& useradd -m -k /etc/skel -u ${UID} -g ${UID} -d $(pwd)/home/${USER_NAME} ${USER_NAME}
+groupadd -g ${NUID} ${USER_NAME} \
+&& useradd -m -k /etc/skel -u ${NUID} -g ${NUID} -d $(pwd)/home/${USER_NAME} ${USER_NAME}
 
 RUN \
 mkdir -p home/${USER_NAME}/.local/bin
 
 RUN \
-chown -R ${UID}:${UID} home/${USER_NAME}
+chown -R ${NUID}:${NUID} home/${USER_NAME}
 #+end_src
 
 On the off chance that we don't have a musl source image around make it possible to use a different builder image.
@@ -4074,7 +4080,7 @@ docker run -it tgbugs/musl:updated-user
 #+begin_src screen
 docker build \
 --tag tgbugs/musl:updated-user \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/updated-user/Dockerfile musl/updated-user
 #+end_src
 
@@ -4307,7 +4313,7 @@ ARG USE_PYTHON_TARGETS  # use if there are issues with mismatched python targets
 # issues bootstrapping pypy3
 RUN --mount=from=tgbugs/repos:latest,source=/var/db/repos,target=/var/db/repos,rw \
 sh -c '\
-USE_PYTHON_TARGETS=${USE_PYTHON_TARGETS:-"$(portageq envvar PYTHON_TARGETS) pypy3_11"} \
+USE_PYTHON_TARGETS=${USE_PYTHON_TARGETS:-"$(portageq envvar PYTHON_TARGETS) pypy3_11 pypy3_12"} \
 && [[ -z ${USE_PYTHON_TARGETS} ]] || \
    echo "*/* PYTHON_TARGETS: -* ${USE_PYTHON_TARGETS}" >> /etc/portage/package.use/00-base\
 '
@@ -6915,7 +6921,7 @@ docker run \
 #+begin_src screen
 <<&docker-build>>
 --tag tgbugs/musl:protege \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/protege/Dockerfile musl/protege
 #+end_src
 
@@ -8318,7 +8324,7 @@ popd
 #+begin_src screen
 docker build \
 --tag tgbugs/musl:kg-release-user \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/kg-release-user/Dockerfile musl/kg-release-user
 #+end_src
 
@@ -8393,13 +8399,13 @@ ARG HOME=/build/home/${USER_NAME}
 
 WORKDIR $HOME
 
-COPY --chown=${UID}:${UID} sckan sckan
+COPY --chown=${NUID}:${NUID} sckan sckan
 
 USER ${USER_NAME}
 
 RUN \
 xdg-user-dirs-update \
-;  rmdir Desktop Pictures Documents Public Downloads Templates Music Videos > /dev/null 2>&1
+;  rmdir Desktop Pictures Documents Public Downloads Templates Music Videos Projects > /dev/null 2>&1
 
 ADD --chown=1000:1000 early-init.el ./.emacs.d/early-init.el
 ADD --chown=1000:1000 init.el ./.emacs.d/init.el
@@ -8524,7 +8530,7 @@ docker run \
 #+begin_src screen
 <<&docker-build>>
 --tag tgbugs/musl:kg-dev \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/kg-dev/Dockerfile musl/kg-dev
 #+end_src
 
@@ -8754,7 +8760,7 @@ tgbugs/musl:kg-dev-user
 #+begin_src screen
 docker build \
 --tag tgbugs/musl:kg-dev-user \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/kg-dev-user/Dockerfile musl/kg-dev-user
 #+end_src
 
@@ -9468,7 +9474,7 @@ docker run \
 #+begin_src screen
 docker build \
 --tag tgbugs/musl:racket-user \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/racket-user/Dockerfile musl/racket-user
 #+end_src
 
@@ -9602,7 +9608,7 @@ index f0b44b0..558765d 100644
 #+begin_src screen
 docker build \
 --tag tgbugs/musl:dynapad-user \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/dynapad-user/Dockerfile musl/dynapad-user
 #+end_src
 
@@ -10665,7 +10671,7 @@ docker run \
 #+begin_src screen
 docker build \
 --tag tgbugs/musl:sbcl-user \
---build-arg UID=<<&UID>> \
+--build-arg NUID=<<&UID>> \
 --file musl/sbcl-user/Dockerfile musl/sbcl-user
 #+end_src
 
@@ -12148,12 +12154,12 @@ addgroup -g ${DUID} docker
 RUN \
 apk add bash docker emacs-nox git screen
 
-ARG UID=1000
+ARG NUID=1000
 ARG USER_NAME=user
 
 RUN \
-addgroup -g ${UID} ${USER_NAME} \
-&& adduser -HD -u ${UID} -G ${USER_NAME} ${USER_NAME} \
+addgroup -g ${NUID} ${USER_NAME} \
+&& adduser -HD -u ${NUID} -G ${USER_NAME} ${USER_NAME} \
 && adduser ${USER_NAME} docker
 
 USER $USER_NAME
