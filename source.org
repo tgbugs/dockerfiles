@@ -1395,7 +1395,7 @@ version around ~>=dev-haskell/parsec-3.1.17~ is installed, works with
 to be fixed.
 
 Bootstrapping 9.8 via 9.4 needs a series of accept_keywords an unmasks to build 9.4 and then upgrade and
-#+begin_src conf :tangle unmask :tangel no
+#+begin_src conf :tangle unmask :tangle no
 =dev-lang/ghc-9.4.8::haskell
 =dev-haskell/hadrian-9.4.8-r1::haskell  # keep for 9.8 merge
 <dev-haskell/cabal-3.10::haskell
@@ -7414,8 +7414,18 @@ cfg=/root/ilx-config
 [ -d /etc/nginx/conf.d ] || mkdir /etc/nginx/conf.d;
 cp ${cfg}/server-confd /etc/conf.d/interlex
 cp ${cfg}/worker-confd /etc/conf.d/interlex-es-index
+# not secrets (host/port/database only); the image's copies are
+# 0600 root and cp preserves that, so make them readable by interlex
+chown interlex:interlex /etc/conf.d/interlex /etc/conf.d/interlex-es-index
 cp ${cfg}/nginx.conf   /etc/nginx/nginx.conf
-cp ${cfg}/uri.*.conf   /etc/nginx/conf.d/
+# stage the profile's nginx site conf; prod's is uri.<host>.conf but the
+# test profile's is <host>.conf (localhost), so copy every *.conf here
+# except nginx.conf (which has its own destination above).
+for siteconf in ${cfg}/*.conf; do
+    [ -e "${siteconf}" ] || continue
+    [ "$(basename "${siteconf}")" = "nginx.conf" ] && continue
+    cp "${siteconf}" /etc/nginx/conf.d/
+done
 
 [ -d /var/lib/interlex/.config ]            || { mkdir /var/lib/interlex/.config; chmod 0700 /var/lib/interlex/.config; }
 [ -d /var/lib/interlex/.config/interlex ]   ||   mkdir /var/lib/interlex/.config/interlex
@@ -7428,8 +7438,8 @@ sec=/var/lib/interlex/.config/orthauth/secrets.sxpr
 ucf=/var/lib/interlex/.config/interlex/config.yaml
 
 _oum=$(umask)
-umask 0077
-[ -f ${cfg}/.pgpass-interlex -a ! -f ${myp} ]      && cp ${cfg}/.pgpass-interlex ${pgp}
+umask 0177  # 0077 leaves cp'd bind-mount files at 0700, not 0600
+[ -f ${cfg}/.pgpass-interlex -a ! -f ${pgp} ]      && cp ${cfg}/.pgpass-interlex ${pgp}
 [ -f ${cfg}/.mypass-interlex -a ! -f ${myp} ]      && cp ${cfg}/.mypass-interlex ${myp}
 [ -f ${cfg}/secrets-interlex.sxpr -a ! -f ${sec} ] && cp ${cfg}/secrets-interlex.sxpr ${sec}
 [ -f ${cfg}/user-config.yaml -a ! -f  ${ucf} ]     && cp ${cfg}/user-config.yaml ${ucf}
@@ -7456,13 +7466,26 @@ touch /var/lib/interlex/.cfg-done
 
 **** common
 #+header: :shebang "#!/usr/bin/env bash"
-#+begin_src bash :tangle ./musl/interlex/entrypoints/common.sh
+#+name: &scratch-chgrp
+#+begin_src bash
+# scratch bind mounts are created by dockerd as root;
+# hand them to the interlex group (setgid, so files
+# created inside inherit it) while keeping ownership
+# with the host user
+for _d in /tmp/interlex-load /tmp/ontologies; do
+  [ -d "$_d" ] && chgrp interlex "$_d" && chmod 2775 "$_d"
+done
+#+end_src
+
+#+begin_src bash :noweb yes :tangle ./musl/interlex/entrypoints/common.sh
 rc-status
 touch /run/openrc/softlevel
 
 /etc/entrypoints/config.sh
 
-profile_hostname=$(basename $(ls /etc/nginx/conf.d/uri.*.conf 2>/dev/null | head -n1) | sed 's/.conf$//')
+<<&scratch-chgrp>>
+
+profile_hostname=$(basename $(ls /etc/nginx/conf.d/*.conf 2>/dev/null | head -n1) | sed 's/.conf$//')
 [ -n "${profile_hostname}" ] && {
 [ -d /etc/letsencrypt/live/${profile_hostname} ] || {
     # testing
@@ -7572,50 +7595,818 @@ INTERLEX_DATABASE=${DATABASE}
 DB_EXISTS=$(runuser -u interlex -- psql --no-password -U postgres -d postgres \
 -h ${INTERLEX_DB_HOST} -p ${INTERLEX_DB_PORT} -tA \
 -c "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = '${INTERLEX_DATABASE}');")
-if { [ "${DB_EXISTS}" = "f" ] || [ "${1}" = "--force" ]; }; then
+# A database with no tables is a leftover from a dbsetup that died
+# partway through: postgres.sql creates the database and roles before
+# the schema steps run. Safe to drop and recreate without --force;
+# a database with tables needs --force.
+DB_HAS_TABLES="t"
+if [ "${DB_EXISTS}" = "t" ]; then
+  if [ "$(runuser -u interlex -- psql --no-password -U postgres -d "${INTERLEX_DATABASE}" \
+    -h ${INTERLEX_DB_HOST} -p ${INTERLEX_DB_PORT} -tA \
+    -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema');")" = "0" ]; then
+    DB_HAS_TABLES="f"
+  fi
+fi
+if { [ "${DB_EXISTS}" = "f" ] || [ "${1}" = "--force" ] || [ "${DB_HAS_TABLES}" = "f" ]; }; then
 runuser -u interlex -- interlex-dbsetup ${INTERLEX_DB_PORT} ${INTERLEX_DATABASE} ${INTERLEX_DB_HOST};
 else
-    echo ${INTERLEX_DATABASE} already exists on ${INTERLEX_DB_HOST}:${INTERLEX_DB_PORT} use --force to drop and recreate
+    echo ${INTERLEX_DATABASE} already exists on ${INTERLEX_DB_HOST}:${INTERLEX_DB_PORT} with tables use --force to drop and recreate
     exit 1;
 fi
 
-#INTERLEX_TEST_DATABASE=$(runuser -u interlex -- python -c 'from interlex.config import auth; print(auth.get("test-database"))')
-#runuser -u interlex -- interlex-dbsetup  ${INTERLEX_DB_PORT} ${INTERLEX_TEST_DATABASE} ${INTERLEX_DB_HOST}
+# Test database (pytest only), provisioned only when absent. Do not
+# honor --force here: interlex-dbsetup drops and recreates
+# unconditionally (postgres.sql: DROP DATABASE IF EXISTS), and
+# resetup.sh is the only entrypoint that drops it.
+INTERLEX_TEST_DATABASE=$(runuser -u interlex -- python -c 'from interlex.config import auth; print(auth.get("test-database"))')
+TEST_DB_EXISTS=$(runuser -u interlex -- psql --no-password -U postgres -d postgres \
+-h ${INTERLEX_DB_HOST} -p ${INTERLEX_DB_PORT} -tA \
+-c "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = '${INTERLEX_TEST_DATABASE}');")
+if [ "${TEST_DB_EXISTS}" = "f" ]; then
+runuser -u interlex -- interlex-dbsetup ${INTERLEX_DB_PORT} ${INTERLEX_TEST_DATABASE} ${INTERLEX_DB_HOST};
+else
+    echo test database ${INTERLEX_TEST_DATABASE} already exists on ${INTERLEX_DB_HOST}:${INTERLEX_DB_PORT} leaving it alone
+fi
 #+end_src
 
-**** passwords
-Run on orchestrator since needs postgres pass.
+**** resetup
+Drop and recreate the TEST database only, then repopulate the base
+group curies. A manual entrypoint, not part of the core setup
+workflow: setup.sh provisions the test database only when absent
+and never drops it, while interlex-dbsetup (called here) drops and
+recreates unconditionally (postgres.sql: DROP DATABASE IF EXISTS).
+Pointed only at the test database, never production.
 #+header: :shebang "#!/usr/bin/env bash"
-#+begin_src bash :tangle ./musl/interlex/entrypoints/passwords.sh
+#+begin_src bash :tangle ./musl/interlex/entrypoints/resetup.sh :mkdirp yes
 /etc/entrypoints/config.sh
 set -e
 
 source /etc/conf.d/interlex
 export PGSSLMODE
+
+INTERLEX_TEST_DATABASE=$(runuser -u interlex -- python -c 'from interlex.config import auth; print(auth.get("test-database"))')
+echo "resetup: dropping and recreating test database ${INTERLEX_TEST_DATABASE} on ${DB_HOST}:${DB_PORT}"
+runuser -u interlex -- interlex-dbsetup ${DB_PORT} ${INTERLEX_TEST_DATABASE} ${DB_HOST}
+
+# Fresh test database has no base curies; repopulate (idempotent,
+# as in curies.sh).
+runuser -u interlex -- pypy3 -c 'from interlex.dangerops import maybe_add_base_curies; maybe_add_base_curies()'
+#+end_src
+
+**** setup-es
+Run on orchestrator since needs the ES cluster reachable.
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :tangle ./musl/interlex/entrypoints/setup-es.sh :mkdirp yes
+/etc/entrypoints/config.sh
+set -e
+
+source /etc/conf.d/interlex-es-index
+export INTERLEX_ES_PROD_HOST=${ES_HOST}
+export INTERLEX_ES_PROD_PORT=${ES_PORT}
+export INTERLEX_ES_PROD_INDEX=${ES_INDEX}
+
+# Fail-safe: --create refuses an existing index; only --force
+# drops and recreates it (mirrors setup.sh for the database). The
+# conf.d supplies the prod endpoints via INTERLEX_ES_PROD_*;
+# scheme and credentials come from the auth-config file.
+if [ "${1}" = "--force" ]; then
+runuser -u interlex -- python -m interlex.es.ops --es-set prod --recreate --yes
+else
+runuser -u interlex -- python -m interlex.es.ops --es-set prod --create
+fi
+#+end_src
+
+**** bulk-es
+One-shot bulk reindex via full_index.py (parallel batch_subjects
+workers). Run on orchestrator: needs the ES cluster and database
+reachable.
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :tangle ./musl/interlex/entrypoints/bulk-es.sh :mkdirp yes
+/etc/entrypoints/config.sh
+set -e
+
+source /etc/conf.d/interlex-es-index
+# Same endpoints as the worker service (interlex-es-index.rc):
+# conf.d supplies the prod DB/ES endpoints via the environment; the
+# auth-config file supplies scheme, credentials, timeout. full_index
+# defaults to the test set, so a bare run never touches prod; pass
+# --es-set prod to opt in. Extra args pass through unchanged.
+export INTERLEX_DB_HOST=${DB_HOST}
+export INTERLEX_DB_PORT=${DB_PORT}
+export INTERLEX_DATABASE=${DATABASE}
+export INTERLEX_ES_PROD_HOST=${ES_HOST}
+export INTERLEX_ES_PROD_PORT=${ES_PORT}
+export INTERLEX_ES_PROD_INDEX=${ES_INDEX}
+export PYTHONBREAKPOINT=0
+
+runuser -u interlex -- python -m interlex.es.full_index "$@"
+#+end_src
+
+**** test
+Integration test driver. No args runs pytest, web, worker,
+webworker; named args run only those sections. Web checks the
+interlex+nginx lifecycle; worker checks the interlex-es-index
+lifecycle, including restart and TERM shutdown.
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :tangle ./musl/interlex/entrypoints/test.sh :mkdirp yes
+set -u
+
+# Sections: pytest (suite against the test database), web
+# (interlex+nginx lifecycle), worker (interlex-es-index lifecycle),
+# webworker (HTTP post + ontology ingest, verified in ES).
+
+PASS=0
+FAIL=0
+SKIP=0
+PYTEST_RC=-1
+
+ok()   { echo "  PASS: $*"; PASS=$((PASS + 1)); }
+bad()  { echo "  FAIL: $*"; FAIL=$((FAIL + 1)); }
+skip() { echo "  SKIP: $*"; SKIP=$((SKIP + 1)); }
+section() { printf '\n=== %s ===\n' "$*"; }
+
+# --- environment preparation -----------------------------------------
+#
+# Prep only: run common.sh (stages conf.d, touches the softlevel
+# marker, self-signed TLS if absent). dhparam.pem and .pgpass/.mypass
+# are left alone: the test profile has no ssl_dhparam, and config.sh
+# staged the credentials 0600.
+prep() {
+    /etc/entrypoints/common.sh
+    mkdir -p /run/nginx
+}
+
+# --- helpers ----------------------------------------------------------
+
+wait_for_socket() {
+    local i
+    for i in $(seq 1 40); do
+        [ -S /run/interlex/socket ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+# http_code URL [curl opts...] -- prints HTTP status (000 = no response)
+http_code() {
+    local url=$1
+    shift
+    curl -s -o /dev/null -w '%{http_code}' -m 8 "$@" "${url}" 2>/dev/null
+}
+
+worker_running() {
+    pgrep -f 'interlex\.es\.index' >/dev/null 2>&1
+}
+
+# --- sections ---------------------------------------------------------
+
+run_pytest() {
+    section "pytest"
+    local tree=/usr/share/interlex/test
+    if [ ! -d "${tree}" ]; then
+        skip "no test tree at ${tree} (not bind-mounted?)"
+        return
+    fi
+    # INTERLEX_DATABASE points the suite at the test database
+    # (resolved as interlex against the staged config); without it
+    # the suite would hit the file's db-database. An unresolvable
+    # test-database is a hard failure.
+    set -a; . /etc/conf.d/interlex 2>/dev/null; set +a
+    local test_db
+    test_db=$(runuser -u interlex -- python -c \
+        'from interlex.config import auth; print(auth.get("test-database"))' \
+        2>/dev/null)
+    [ -n "${test_db}" ] || { bad "could not resolve test-database"; return; }
+
+    cd "${tree}" || { bad "cannot enter ${tree}"; return; }
+    # Tee the report to console and file; --tb=line and
+    # no:cacheprovider keep output small and out of the checkout.
+    # Skip test_alt: it needs a ~/.mypass this run does not provision.
+    local log=/var/log/interlex/pytest.log
+    mkdir -p "${log%/*}"
+    # runuser HOME is /var/lib/interlex (staged config + pgpass);
+    # PYTHONBREAKPOINT=0 keeps stray breakpoint() calls out of pdb;
+    # tee runs as root, so interlex need not own the log.
+    local envargs=(PYTHONBREAKPOINT=0 "INTERLEX_DATABASE=${test_db}")
+    # PGSSLMODE from staged conf.d: without it libpq falls back to
+    # prefer -> TLS against the non-TLS test postgres.
+    [ -n "${PGSSLMODE:-}" ] && envargs+=("PGSSLMODE=${PGSSLMODE}")
+    runuser -u interlex -- env "${envargs[@]}" \
+        pytest -q --tb=line -p no:cacheprovider \
+        --ignore="${tree}/test_alt.py" "$@" 2>&1 | tee "${log}"
+    PYTEST_RC=${PIPESTATUS[0]}
+    echo "  pytest exit: ${PYTEST_RC} (full report: ${log})"
+}
+
+run_web() {
+    section "web: interlex + nginx lifecycle"
+
+    rc-service interlex start >/dev/null 2>&1
+    if wait_for_socket; then ok "interlex started (socket present)"; else bad "interlex socket never appeared"; fi
+    rc-service nginx start >/dev/null 2>&1
+    if rc-service nginx status 2>/dev/null | grep -q started; then ok "nginx started"; else bad "nginx not started"; fi
+
+    local code
+    code=$(http_code https://localhost/ -k)
+    if [ -n "${code}" ] && [ "${code}" != "000" ]; then
+        ok "https query responded (HTTP ${code})"
+    else
+        bad "https query got no response"
+    fi
+    code=$(http_code http://localhost/)
+    if [ "${code}" = "301" ]; then ok "http query redirects (301)"; else bad "http query unexpected (HTTP ${code:-none})"; fi
+
+    rc-service nginx stop >/dev/null 2>&1
+    rc-service interlex stop >/dev/null 2>&1
+    if [ ! -S /run/interlex/socket ]; then ok "interlex stopped (socket removed)"; else bad "socket still present after stop"; fi
+
+    rc-service interlex start >/dev/null 2>&1
+    if wait_for_socket; then ok "interlex restarted (socket present)"; else bad "socket never appeared after restart"; fi
+    rc-service nginx start >/dev/null 2>&1
+    if rc-service nginx status 2>/dev/null | grep -q started; then ok "nginx restarted"; else bad "nginx not restarted"; fi
+    code=$(http_code https://localhost/ -k)
+    if [ -n "${code}" ] && [ "${code}" != "000" ]; then
+        ok "https query after restart responded (HTTP ${code})"
+    else
+        bad "https query after restart got no response"
+    fi
+
+    rc-service nginx stop >/dev/null 2>&1
+    rc-service interlex stop >/dev/null 2>&1
+    if [ ! -S /run/interlex/socket ]; then ok "final shutdown complete (socket removed)"; else bad "socket still present after final stop"; fi
+}
+
+run_worker() {
+    section "worker: interlex-es-index lifecycle"
+
+    # Keep rc-service output visible: configcheck failures are the
+    # usual reason the worker does not start, and they are otherwise
+    # thrown away.
+    rc-service interlex-es-index start
+    if rc-service interlex-es-index status 2>/dev/null | grep -q started; then ok "worker started"; else bad "worker not started"; fi
+    sleep 3
+    if worker_running; then ok "worker process running"; else bad "worker process not running"; fi
+    if grep -q 'ES index worker starting' /var/log/interlex/es-index/es-index.log 2>/dev/null; then
+        ok "worker logged startup"
+    else
+        bad "no worker startup line in log"
+        tail -20 /var/log/interlex/es-index/es-index.log 2>/dev/null
+    fi
+
+    rc-service interlex-es-index stop >/dev/null 2>&1
+    if rc-service interlex-es-index status 2>/dev/null | grep -q stopped; then ok "worker stopped (TERM)"; else bad "worker not stopped"; fi
+    if worker_running; then bad "worker process survived stop"; else ok "worker process gone after stop"; fi
+
+    rc-service interlex-es-index start
+    if rc-service interlex-es-index status 2>/dev/null | grep -q started; then ok "worker restarted"; else bad "worker not restarted"; fi
+    sleep 3
+    if worker_running; then ok "worker process running after restart"; else bad "worker process not running after restart"; fi
+
+    rc-service interlex-es-index stop >/dev/null 2>&1
+    if rc-service interlex-es-index status 2>/dev/null | grep -q stopped; then ok "worker final stop (TERM)"; else bad "worker not finally stopped"; fi
+    if worker_running; then bad "worker process survived final stop"; else ok "worker process gone after final stop"; fi
+}
+
+run_webworker() {
+    section "web+worker: post a term and ingest an ontology, verify indexing"
+
+    rc-service interlex start >/dev/null 2>&1
+    if wait_for_socket; then ok "interlex started (socket present)"; else bad "interlex socket never appeared"; fi
+    rc-service nginx start >/dev/null 2>&1
+    if rc-service nginx status 2>/dev/null | grep -q started; then ok "nginx started"; else bad "nginx not started"; fi
+    rc-service interlex-es-index start
+    if rc-service interlex-es-index status 2>/dev/null | grep -q started; then ok "worker started"; else bad "worker not started"; fi
+    sleep 3
+    if worker_running; then ok "worker process running"; else bad "worker process not running"; fi
+    if ! worker_running; then
+        # Without a running worker the post/ingest check and the
+        # shutdown checks below are meaningless; report and stop
+        # here instead of failing them all downstream.
+        bad "worker not running; skipping post/index check and shutdown checks"
+        return
+    fi
+
+    # POST + ES poll live in webworker.py (JSON, 303, polling)
+    if runuser -u interlex -- python /etc/entrypoints/webworker.py; then
+        ok "new term and ontology ingested and indexed by worker"
+    else
+        bad "web+worker post/index check failed"
+    fi
+
+    rc-service nginx stop >/dev/null 2>&1
+    rc-service interlex stop >/dev/null 2>&1
+    rc-service interlex-es-index stop >/dev/null 2>&1
+    if [ ! -S /run/interlex/socket ]; then ok "interlex stopped (socket removed)"; else bad "socket still present after stop"; fi
+    if worker_running; then bad "worker process survived stop"; else ok "worker process gone after stop"; fi
+}
+
+# --- main -------------------------------------------------------------
+
+prep
+
+# pytest's exit code gates only when pytest is explicitly requested;
+# with no args the lifecycle checks gate, so pytest failures cannot
+# mask (or be masked by) lifecycle results.
+explicit_pytest=0
+if [ $# -gt 0 ]; then
+    for s in "$@"; do
+        [ "${s}" = "pytest" ] && explicit_pytest=1
+    done
+fi
+
+if [ $# -eq 0 ]; then
+    set -- pytest web worker webworker
+fi
+
+for s in "$@"; do
+    case "${s}" in
+        pytest) run_pytest ;;
+        web)    run_web ;;
+        worker) run_worker ;;
+        webworker) run_webworker ;;
+        all)    run_pytest; run_web; run_worker; run_webworker ;;
+        *)      echo "unknown section: ${s} (expected pytest, web, worker, webworker, all)" ;;
+    esac
+done
+
+printf '\n=== summary: %d passed, %d failed, %d skipped (pytest exit %d) ===\n' \
+    "${PASS}" "${FAIL}" "${SKIP}" "${PYTEST_RC}"
+if [ "${explicit_pytest}" = "1" ] && [ "${PYTEST_RC}" -ne 0 ]; then
+    exit 1
+fi
+[ "${FAIL}" -eq 0 ]
+#+end_src
+
+Post a new term to the live web endpoint and verify the worker
+indexes it.  Run by test.sh's webworker section (not pytest) as
+the interlex user; the ES target is the worker's own conf.d.
+#+header: :shebang "#!/usr/bin/env python"
+#+begin_src python :tangle ./musl/interlex/entrypoints/webworker.py :mkdirp yes
+#!/usr/bin/env python
+"""web+worker end-to-end check, run by test.sh (not pytest): create a
+throwaway user over HTTP, associate a mock ORCID over HTTP, mint an
+API key over HTTP, POST a new term to the live web endpoint as that
+user, then poll Elasticsearch until the worker has indexed it; then
+generate a fresh ontology file in /tmp (a new namespace every run)
+and ingest it, polling until the ontology and both terms from it
+are indexed. Exercises the HTTP API, the identity_relations ->
+subjects_changed trigger, and the interlex-es-index worker end to end.
+
+Needs the test profile's email-verify: false and orcid-mock: true
+(association redirects straight to the landing URL with a
+generated code)."""
+
+import secrets
+import sys
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+
+import requests
+import urllib3
+
+BASE = 'https://localhost'
+
+# the test profile serves a self-signed certificate
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def read_conf(path):
+    conf = {}
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                key, _, value = line.partition('=')
+                conf[key.strip()] = value.strip()
+    return conf
+
+
+def read_worker_conf(path='/etc/conf.d/interlex-es-index'):
+    try:
+        conf = read_conf(path)
+    except OSError as e:
+        sys.exit(f'cannot read worker config {path}: {e}')
+    for key in ('ES_INDEX', 'ES_HOST'):
+        if key not in conf:
+            sys.exit(f'{key} not set in {path}')
+    conf.setdefault('ES_PORT', '9200')
+    return conf
+
+
+def wait_for_doc(es, iri, pred, what, t0):
+    # poll GET {es}/_doc/{iri} (the doc _id is the subject IRI) until
+    # the indexed document's _source satisfies pred; return None on
+    # timeout so the caller can report and move on to the next check
+    # instead of aborting the whole run
+    for _ in range(30):
+        try:
+            resp = requests.get(f'{es}/_doc/{urllib.parse.quote(iri, safe="")}', timeout=5)
+            if resp.status_code == 200:
+                src = resp.json().get('_source', {})
+                if pred(src):
+                    return src
+        except Exception:
+            pass
+        time.sleep(2)
+    print(f'FAIL: {what} not indexed in ES')
+    return None
+
+
+def check_ontology_ingest(username, conf):
+    """Returns True if the ontology and both terms from it indexed."""
+    from interlex.ingest import ingest_path
+    # a fresh namespace every run, so each run ingests a new ontology
+    # rather than re-checking documents a previous run left behind
+    token = secrets.token_hex(4)
+    base = f'http://example.org/webworker-test-ontology-{token}'
+    fixture = Path(f'/tmp/webworker-test-ontology-{token}.ttl')
+    fixture.write_text(
+        f'''@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ex: <{base}/> .
+
+<{base}> a owl:Ontology ;
+    rdfs:label "Webworker test ontology {token}" .
+
+ex:hasNote a owl:AnnotationProperty ;
+    rdfs:label "Webworker test note {token}" .
+
+ex:TestThing a owl:Class ;
+    rdfs:label "Webworker test thing {token}" .
+''')
+    ingest_path(fixture, username, commit=True)
+    t0 = time.monotonic()
+    es = f"http://{conf['ES_HOST']}:{conf['ES_PORT']}/{conf['ES_INDEX']}"
+    ok = True
+    ont = wait_for_doc(es, base,
+                       lambda src: src.get('type') == 'owl:Ontology',
+                       f"ontology {base!r}", t0)
+    if ont is None:
+        ok = False
+    else:
+        print(f"indexed in ES ({conf['ES_INDEX']}) in {time.monotonic() - t0:.1f}s: "
+              f"ontology {ont.get('iri')!r} type {ont.get('type')!r}")
+    for iri, label, what in [
+            (f'{base}/hasNote', f'Webworker test note {token}',
+             'annotation property'),
+            (f'{base}/TestThing', f'Webworker test thing {token}',
+             'class')]:
+        doc = wait_for_doc(es, iri,
+                           lambda src, label=label: src.get('label') == label,
+                           f"{what} {iri!r}", t0)
+        if doc is None:
+            ok = False
+        else:
+            print(f"indexed in ES ({conf['ES_INDEX']}) in {time.monotonic() - t0:.1f}s: "
+                  f"{what} label {doc.get('label')!r} in _source of {doc.get('iri')!r}")
+    return ok
+
+
+def main():
+    session = requests.Session()
+    session.verify = False  # self-signed test certificate
+
+    # create a throwaway user; the POST logs in a fresh session, which
+    # the association and api-token-new calls below need
+    username = f'wwtest-{secrets.token_hex(4)}'
+    resp = session.post(
+        f'{BASE}/u/ops/user-new',
+        data={'username': username,
+              'password': 'ww-' + secrets.token_hex(16),
+              'email': f'{username}@example.org'},
+        headers={'Accept': 'application/json'}, timeout=30,
+        allow_redirects=False)  # keep the 303 (session established)
+    if resp.status_code not in (201, 303):
+        sys.exit(f'POST /u/ops/user-new returned {resp.status_code}: {resp.text[:200]!r}')
+
+    # associate a mock ORCID: orcid-assoc redirects (302) straight to
+    # the landing URL with a generated code + state; follow it by hand
+    resp = session.get(f'{BASE}/{username}/priv/orcid-assoc',
+                       allow_redirects=False, timeout=30)
+    if resp.status_code != 302 or 'Location' not in resp.headers:
+        sys.exit(f'GET orcid-assoc returned {resp.status_code}: {resp.text[:200]!r}')
+    resp = session.get(urllib.parse.urljoin(BASE + '/', resp.headers['Location']),
+                       timeout=30)
+    if resp.status_code >= 400:
+        sys.exit(f'GET orcid landing returned {resp.status_code}: {resp.text[:200]!r}')
+
+    resp = session.post(
+        f'{BASE}/{username}/priv/api-token-new',
+        json={'token-type': 'personal', 'scope': 'settings-all'},
+        headers={'Accept': 'application/json'}, timeout=30)
+    if resp.status_code != 201:
+        sys.exit(f'POST api-token-new returned {resp.status_code}: {resp.text[:200]!r}')
+    token = resp.json()['key']
+
+    label = f'webworker test term {uuid.uuid4().hex[:8]}'
+    url = f'{BASE}/{username}/priv/entity-new'
+    resp = session.get(url, headers={'Authorization': f'Bearer {token}'},
+                       timeout=30)
+    if resp.status_code >= 400:
+        sys.exit(f'GET {url} returned {resp.status_code}')
+    resp = session.post(
+        url,
+        json={'rdf-type': 'owl:Class', 'label': label,
+              'exact': [f'{label} one']},
+        headers={'Authorization': f'Bearer {token}',
+                 'Accept': 'application/json'}, timeout=30,
+        allow_redirects=False)  # keep the 303 (term created)
+    if resp.status_code != 303:
+        sys.exit(f'POST {url} returned {resp.status_code}, expected 303')
+    t0 = time.monotonic()
+    print(f'posted new term {label!r} -> {resp.headers.get("Location")}')
+
+    # poll ES until the indexed document's JSON carries the
+    # posted label (a hit count alone does not prove that)
+    conf = read_worker_conf()
+    es = f"http://{conf['ES_HOST']}:{conf['ES_PORT']}/{conf['ES_INDEX']}"
+    query = {'query': {'match_phrase': {'label': label}}, 'size': 10}
+    indexed = False
+    for _ in range(30):
+        try:
+            resp = requests.post(f'{es}/_search', json=query, timeout=5)
+            for hit in resp.json()['hits']['hits']:
+                if hit['_source'].get('label') == label:
+                    print(f"indexed in ES ({conf['ES_INDEX']}) "
+                          f"in {time.monotonic() - t0:.1f}s: "
+                          f"label {label!r} in _source of {hit['_id']}")
+                    indexed = True
+                    break
+        except Exception:
+            pass
+        if indexed:
+            break
+        time.sleep(2)
+    if not indexed:
+        # report and continue: an entity-new failure should not
+        # prevent the ontology-ingest check from running; the
+        # section fails at the end if either check failed
+        print(f'FAIL: new term {label!r} not indexed in ES after POST')
+
+    ok = indexed and check_ontology_ingest(username, conf)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()
+#+end_src
+
+**** passwords
+Run on orchestrator since needs postgres pass.
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :tangle ./musl/interlex/entrypoints/passwords.sh :mkdirp yes
+set -e
+/etc/entrypoints/config.sh
+
+[ -f /etc/conf.d/interlex ] || { echo "passwords.sh: missing /etc/conf.d/interlex (config.sh did not stage it)" >&2; exit 1; }
+source /etc/conf.d/interlex
+[ -n "${PGSSLMODE:-}" ] && export PGSSLMODE
 INTERLEX_DB_HOST=${DB_HOST}
 INTERLEX_DB_PORT=${DB_PORT}
 INTERLEX_DATABASE=${DATABASE}
+[ -n "${INTERLEX_DB_HOST}" ] || { echo "passwords.sh: DB_HOST not set in /etc/conf.d/interlex" >&2; exit 1; }
+[ -n "${INTERLEX_DB_PORT}" ] || { echo "passwords.sh: DB_PORT not set in /etc/conf.d/interlex" >&2; exit 1; }
+[ -n "${INTERLEX_DATABASE}" ] || { echo "passwords.sh: DATABASE not set in /etc/conf.d/interlex" >&2; exit 1; }
 ILX_USER=$(runuser -u interlex -- python -c 'from interlex.config import auth; print(auth.get("db-user"))')
+if [ -z "${ILX_USER}" ] || [ "${ILX_USER}" = "None" ] || ! [[ "${ILX_USER}" =~ ^[A-Za-z_][-A-Za-z0-9_$]*$ ]]; then
+  echo "passwords.sh: db-user not set or invalid in config (got '${ILX_USER}')" >&2; exit 1
+fi
 
-set +e
-runuser -u interlex -- psql --no-password -U postgres -h ${INTERLEX_DB_HOST} -p ${INTERLEX_DB_PORT} -d postgres -v ON_ERROR_STOP=on << EOF
-select exists (select rolname from pg_roles where rolname = 'interlex-admin' and rolpassword is not null and rolpassword != '') as has_password \gset
-\if :has_password
-\else
-  \echo not set
-  SELECT this_function_does_not_exist();
-\endif
-EOF
-passex=$?
-passex=1  # FIXME completely broken as role password is ***** even when no password is set
-set -e
+# --batch: never set a password interactively.  A role missing from the
+# pgpass is then a hard failure instead of a password prompt.
+# Without --batch, a missing entry is prompted for.  --reset forces
+# both roles to be set again, even if they already carry a password.
+BATCH=0
+RESET=""
+for _arg in "$@"; do
+  case "${_arg}" in
+    --batch)          BATCH=1 ;;
+    --reset)          RESET=1 ;;
+    *) echo "passwords.sh: unknown argument ${_arg} (usage: [--batch] [--reset])" >&2; exit 2 ;;
+  esac
+done
 
-{ [ "${passex}" = 0 ] && [ -z "${1}" ]; } || {
-runuser -u interlex -- psql --no-password -U postgres -h ${INTERLEX_DB_HOST} -p ${INTERLEX_DB_PORT} -d postgres -c "\password interlex-admin" || true
-runuser -u interlex -- psql --no-password -U postgres -h ${INTERLEX_DB_HOST} -p ${INTERLEX_DB_PORT} -d postgres -c "\password ${ILX_USER}"
+# Bound every connection so an unreachable database fails fast
+# instead of hanging the orchestrator.  libpq reads this as seconds.
+export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-5}"
+
+# config.sh copies the mounted .pgpass-interlex to $HOME/.pgpass
+# (/var/lib/interlex/.pgpass) on first run (fresh --rm container),
+# the pgpass psql finds via $HOME. pgpass_field splits on unescaped
+# colons, matches host, port, and database exactly or via '*', and
+# takes the first matching line, like libpq.
+PGPASS=/var/lib/interlex/.pgpass
+[ -f "${PGPASS}" ] || { echo "passwords.sh: missing pgpass ${PGPASS}" >&2; exit 1; }
+pgpass_field () {
+  local _host="${INTERLEX_DB_HOST}" _db="${INTERLEX_DATABASE}" _user="${1}"
+  local _line _rest _field _fields
+  while IFS= read -r _line || [ -n "${_line}" ]; do
+    _line="${_line%$'\r'}"  # tolerate CRLF pgpass files
+    case "${_line}" in ''|'#'*) continue ;; esac
+    _rest="${_line}"; _fields=()
+    while [ -n "${_rest}" ]; do
+      _field=""
+      while [ -n "${_rest}" ]; do
+        case "${_rest}" in
+          \\:* ) _field+=":"; _rest="${_rest#\\:}" ;;
+          \\\\* ) _field+='\' ; _rest="${_rest#\\\\}" ;;
+          :*) break ;;
+          *)  _field+="${_rest%"${_rest#?}"}"; _rest="${_rest#?}" ;;
+        esac
+      done
+      _fields+=("${_field}")
+      _rest="${_rest#:}"
+    done
+    if [ "${#_fields[@]}" -ge 5 ] && [ "${_fields[3]}" = "${_user}" ] &&
+       { [ "${_fields[0]}" = "${_host}" ] || [ "${_fields[0]}" = '*' ]; } &&
+       { [ "${_fields[1]}" = "${INTERLEX_DB_PORT}" ] || [ "${_fields[1]}" = '*' ]; } &&
+       { [ "${_fields[2]}" = "${_db}" ] || [ "${_fields[2]}" = '*' ]; }; then
+      printf '%s' "${_fields[4]}"
+      return 0
+    fi
+  done < "${PGPASS}"
+  return 0  # no entry: empty value, callers treat it as missing
 }
+
+# Escaping helpers.  esc_set is for psql \set values (backslashes and
+# single quotes doubled, its own escaping, distinct from SQL's);
+# esc_pgpass is for pgpass fields (backslashes and colons escaped);
+# esc_ident is for SQL identifiers (double quotes doubled).
+esc_set ()    { printf '%s' "${1}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g"; }
+esc_pgpass () { printf '%s' "${1}" | sed -e 's/\\/\\\\/g' -e 's/:/\\:/g'; }
+esc_ident ()  { printf '%s' "${1}" | sed -e 's/"/""/g'; }
+
+ADMIN_PW="$(pgpass_field interlex-admin)"
+USER_PW="$(pgpass_field "${ILX_USER}")"
+
+if [ "${BATCH}" = "1" ]; then
+  if [ -z "${ADMIN_PW}" ]; then
+    echo "passwords.sh: --batch: no pgpass entry for interlex-admin" >&2
+    exit 1
+  fi
+  if [ -z "${USER_PW}" ]; then
+    echo "passwords.sh: --batch: no pgpass entry for ${ILX_USER}" >&2
+    exit 1
+  fi
+fi
+
+# Preflight the ALTER path: it connects as postgres, so a missing or
+# wrong postgres pgpass entry, or an unreachable database, must fail
+# here with a clear message instead of looking like a wrong role
+# password after the probes below.  libpq matches the pgpass entry
+# itself, so a successful SELECT 1 is the exact check needed.
+if ! runuser -u interlex -- psql --no-password -tA -U postgres \
+    -h "${INTERLEX_DB_HOST}" -p "${INTERLEX_DB_PORT}" -d postgres \
+    -c 'SELECT 1;' >/dev/null 2>&1; then
+  echo "passwords.sh: cannot connect as postgres (no pgpass entry, wrong postgres password, or database unreachable)" >&2
+  exit 1
+fi
+
+# Probe by attempting an authenticated connection AS each role with
+# its pgpass password, via a 0600 temp pgpass file (never PGPASSWORD).
+# A successful connection is the only "already carries this
+# password" signal without superuser: pg_authid/pg_shadow are denied
+# to non-superusers and pg_roles masks rolpassword as '********'.
+# A role with no pgpass entry has nothing to probe with.
+probe_role () {
+  local _role="${1}" _pw="${2}" _tmp _rc=0
+  # create, fill, and remove the temp pgpass as the interlex user
+  # who reads it: a root-owned 0600 file is unreadable under runuser,
+  # and root cannot write into (or unlink) an interlex-owned one in
+  # this container.  The password travels via stdin to tee, never on
+  # a command line.
+  _tmp=$(runuser -u interlex -- mktemp /tmp/.ilx-pgpass.XXXXXX) || return 1
+  # remove the temp pgpass even if killed mid-probe (a leftover is a
+  # plaintext credential on disk); disarmed after the explicit rm
+  _probe_tmp="${_tmp}"
+  trap 'runuser -u interlex -- rm -f "${_probe_tmp}" 2>/dev/null || true' EXIT
+  # escape every field: an unescaped ':' in a host (IPv6) or
+  # database would corrupt the pgpass line
+  printf '%s:%s:%s:%s:%s\n' "$(esc_pgpass "${INTERLEX_DB_HOST}")" \
+    "$(esc_pgpass "${INTERLEX_DB_PORT}")" "$(esc_pgpass "${INTERLEX_DATABASE}")" \
+    "${_role}" "$(esc_pgpass "${_pw}")" \
+    | runuser -u interlex -- tee "${_tmp}" >/dev/null
+  set +e
+  PGPASSFILE="${_tmp}" runuser -u interlex -- psql --no-password -tA \
+    -U "${_role}" -h "${INTERLEX_DB_HOST}" -p "${INTERLEX_DB_PORT}" \
+    -d "${INTERLEX_DATABASE}" -c 'SELECT 1;' >/dev/null 2>&1
+  _rc=$?
+  set -e
+  runuser -u interlex -- rm -f "${_tmp}" || true  # don't mask the probe result
+  trap - EXIT
+  return "${_rc}"
+}
+
+ADMIN_SET=f
+USER_SET=f
+if [ -n "${ADMIN_PW}" ]; then
+  if probe_role interlex-admin "${ADMIN_PW}"; then ADMIN_SET=t; fi
+fi
+if [ -n "${USER_PW}" ]; then
+  if probe_role "${ILX_USER}" "${USER_PW}"; then USER_SET=t; fi
+fi
+
+ADMIN_NEEDS=f
+USER_NEEDS=f
+if [ "${ADMIN_SET}" = "f" ]; then ADMIN_NEEDS=t; fi
+if [ "${USER_SET}" = "f" ]; then USER_NEEDS=t; fi
+if [ -n "${RESET}" ]; then
+  ADMIN_NEEDS=t
+  USER_NEEDS=t
+fi
+
+if [ "${ADMIN_NEEDS}" = "f" ] && [ "${USER_NEEDS}" = "f" ]; then
+  # both roles already carry their pgpass password and no reset was
+  # requested: leave them alone so a re-run can never clobber a
+  # working password
+  echo "passwords.sh: interlex-admin and ${ILX_USER} already have passwords; nothing to do (pass --reset to reset)"
+  exit 0
+fi
+
+# Set the accumulated \set/ALTER statements in one connection as
+# postgres (which holds ADMIN on both roles), then clear SQL.
+SQL=""
+append_alter () {
+  SQL="${SQL}\set ${1} '$(esc_set "${3}")'"$'\n'
+  SQL="${SQL}ALTER ROLE \"$(esc_ident "${2}")\" WITH PASSWORD :'${1}';"$'\n'
+}
+run_alter_sql () {
+  [ -n "${SQL}" ] || return 0
+  # one transaction: ALTER ROLE is transactional, so a failure on the
+  # second role must not leave the first role already reset
+  printf 'BEGIN;\n%sCOMMIT;\n' "${SQL}" | runuser -u interlex -- psql --no-password -U postgres \
+    -h "${INTERLEX_DB_HOST}" -p "${INTERLEX_DB_PORT}" -d postgres \
+    -v ON_ERROR_STOP=on || exit 1
+  SQL=""
+}
+
+# Roles with no pgpass entry: prompt for the password (twice, and
+# reject empty or mismatched input) and set it through the same
+# \set/:'name' ALTER as the pgpass path, then verify by logging in
+# as the role.  psql \password is not used: empty input clears the
+# password instead of cancelling, and checking pg_authid for a set
+# password would require superuser, which RDS does not allow.
+# Read one password from the terminal, printing '*' per character
+# for visual feedback (like psql \password) instead of echoing it.
+# The password is returned on stdout; prompt and '*' go to stderr.
+read_masked () {
+  local _prompt="${1}" _pw="" _ch
+  printf '%s' "${_prompt}" >&2
+  while IFS= read -r -s -n 1 _ch; do
+    case "${_ch}" in
+      "") break ;;
+      $'\b' | $'\x7f') _pw="${_pw%?}"; printf '\b \b' >&2 ;;
+      *) _pw="${_pw}${_ch}"; printf '*' >&2 ;;
+    esac
+  done
+  printf '\n' >&2
+  printf '%s' "${_pw}"
+}
+set_password_interactive () {
+  local _role="${1}" _pw _confirm
+  _pw=$(read_masked "New password for ${_role}: ") || return 1
+  _confirm=$(read_masked "Confirm password for ${_role}: ") || return 1
+  [ -n "${_pw}" ] || { echo "passwords.sh: empty password for ${_role}, not set" >&2; return 1; }
+  [ "${_pw}" = "${_confirm}" ] || { echo "passwords.sh: passwords for ${_role} do not match" >&2; return 1; }
+  append_alter pw_prompt "${_role}" "${_pw}"
+  run_alter_sql
+  probe_role "${_role}" "${_pw}" || { echo "passwords.sh: could not log in as ${_role} after setting its password" >&2; exit 1; }
+  unset _pw _confirm
+}
+if [ "${ADMIN_NEEDS}" = "t" ] && [ -z "${ADMIN_PW}" ]; then
+  set_password_interactive interlex-admin || exit 1
+fi
+if [ "${USER_NEEDS}" = "t" ] && [ -z "${USER_PW}" ]; then
+  set_password_interactive "${ILX_USER}" || exit 1
+fi
+
+# Roles with a pgpass password that still need setting.
+if [ "${ADMIN_NEEDS}" = "t" ] && [ -n "${ADMIN_PW}" ]; then
+  append_alter pw_admin interlex-admin "${ADMIN_PW}"
+fi
+if [ "${USER_NEEDS}" = "t" ] && [ -n "${USER_PW}" ]; then
+  append_alter pw_user "${ILX_USER}" "${USER_PW}"
+fi
+run_alter_sql
+
+SET_ROLES=""
+if [ "${ADMIN_NEEDS}" = "t" ]; then SET_ROLES="interlex-admin"; fi
+if [ "${USER_NEEDS}" = "t" ]; then
+  if [ -n "${SET_ROLES}" ]; then SET_ROLES="${SET_ROLES} and ${ILX_USER}"; else SET_ROLES="${ILX_USER}"; fi
+fi
+echo "passwords.sh: set passwords for ${SET_ROLES}"
 #+end_src
-# FIXME TODO need to be able to get the result of the password check up one level, maybe as /etc/entrypoints/check-password.sh?
+
+#+end_src
+# FIXME TODO the probe connects as each role to test its password (no
+# catalog probe works in production: pg_authid/pg_shadow are denied to
+# non-superusers and pg_roles masks rolpassword as '********') and reports
+# the outcome via the exit code, which docker-run-ilx-passwords
+# propagates; a dedicated /etc/entrypoints/check-password.sh could still
+# surface that to the setup orchestration so the re-setup only fires on
+# the missing-password case
 
 **** admin
 Run on orchestrator since needs interlex-admin pass.
@@ -7625,8 +8416,10 @@ Run on orchestrator since needs interlex-admin pass.
 set -e
 source /etc/conf.d/interlex  # FIXME needed for PGSSLMODE
 export PGSSLMODE
+# "${@}" carries optional flags (--reserved, --no-password,
+# --also-test) to register_first_admin; --also-test also registers
+# the configured test-api-user in the test database.
 runuser -u interlex -- pypy3 -c 'from interlex.dangerops import register_first_admin; register_first_admin()' "${@}"
-# FIXME TODO we might also want to register for the test database?
 #+end_src
 
 **** api-key
@@ -7640,15 +8433,16 @@ mv /var/lib/interlex/.config/interlex/config.yaml /var/lib/interlex/.config/inte
 cp ${euc} /var/lib/interlex/.config/interlex/config.yaml
 chown interlex:interlex /var/lib/interlex/.config/interlex/config.yaml
 INTERLEX_API_KEY=$(runuser -u interlex -- python -c 'from interlex.config import auth; print(auth.get("interlex-api-key"))')
-INTERLEX_TEST_API_KEY=$(runuser -u interlex -- python -c 'from interlex.config import auth; print(auth.get("interlex-test-api-key"))')
-# TODO we might also need to get the test user? but we aren't checking alignment of api keys with systems etc.
-# also we don't really want keys to be reused so we could generate new ones here ... but then they might not get inserted ... ugh
 unlink /var/lib/interlex/.config/interlex/config.yaml
 mv /var/lib/interlex/.config/interlex/config.yaml.real /var/lib/interlex/.config/interlex/config.yaml
 source /etc/conf.d/interlex  # FIXME needed for PGSSLMODE
-export PGSSLMODE INTERLEX_API_KEY INTERLEX_TEST_API_KEY
+export PGSSLMODE INTERLEX_API_KEY
 runuser -u interlex -- pypy3 -m interlex.cli ops api-key --user ${1} --production # || true
-#runuser -u interlex -- pypy3 -m interlex.cli ops api-key --user ${1} # TODO needs the admin user registered on test db which we don't do right now
+# ops api-key (no --production) reads interlex-test-api-key and
+# test-api-user itself. maybe_add_test_api_key registers the key iff
+# the configured test user already exists in the test db
+# (docker-run-ilx-admin --also-test); otherwise it skips.
+runuser -u interlex -- pypy3 -c 'from interlex.dangerops import maybe_add_test_api_key; maybe_add_test_api_key()'
 #+end_src
 
 **** curies
@@ -7660,7 +8454,11 @@ source /etc/conf.d/interlex  # FIXME needed for PGSSLMODE
 export PGSSLMODE
 # TODO move this into dbsetup so we can avoid all the issues related to missing curies
 runuser -u interlex -- pypy3 -m interlex.cli ops curies --group base --production
-#runuser -u interlex -- pypy3 -m interlex.cli ops curies --group base # TODO skip for now
+# the test database (pytest only) needs its own copy of the base group
+# curies; maybe_add_base_curies resolves the test endpoint itself and
+# is idempotent (inserts only when the base perspective is empty), so
+# it never touches production and is safe to run repeatedly.
+runuser -u interlex -- pypy3 -c 'from interlex.dangerops import maybe_add_base_curies; maybe_add_base_curies()'
 #+end_src
 
 **** sync
@@ -7680,11 +8478,11 @@ runuser -u interlex -- pypy3 -m interlex.cli sync
 
 **** ingest
 #+header: :shebang "#!/usr/bin/env bash"
-#+begin_src bash :tangle ./musl/interlex/entrypoints/ingest.sh
+#+begin_src bash :noweb yes :tangle ./musl/interlex/entrypoints/ingest.sh
 /etc/entrypoints/config.sh
 source /etc/conf.d/interlex  # FIXME needed for PGSSLMODE
 export PGSSLMODE
-chown interlex:interlex /tmp/interlex-load
+<<&scratch-chgrp>>
 for uri in ${@}; do
 runuser -u interlex -- pypy3 -m interlex.ingest tgbugs ${uri} --commit --debug
 done
