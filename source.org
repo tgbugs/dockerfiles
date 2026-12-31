@@ -7398,6 +7398,162 @@ if changed:
     print('generated test api key secrets')
 #+end_src
 
+# shared readiness poll: run a predicate until it succeeds
+#+name: &wait-for
+#+begin_src bash
+wait_for() { # description, tries, predicate...
+  local desc=$1 tries=$2; shift 2
+  for _ in $(seq 1 "${tries}"); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  echo "wait_for: ${desc} not ready" >&2
+  return 1
+}
+#+end_src
+
+# bring up the postgres and elasticsearch test sidecars on
+# ${_test_network}, reusing already-running containers. Shared
+# by &test-musl-interlex (inline) and &auto-test-setup (via
+# ./test-sidecars.sh, placed in the profile directory by
+# &podman-test-script). The caller sets ${_pgpass_test} and
+# ${_postgres_setup} to paths visible to the docker daemon
+# being driven; _publish exposes postgres/ES on host ports
+# (${_pg_port:-15432} / ${_es_port:-19200}) for containers
+# that reach them via host.containers.internal instead of
+# the network alias.
+#+name: &test-sidecars
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :tangle ./bin/test-sidecars.sh :mkdirp yes :noweb yes
+set -e
+[ -f "${_postgres_setup}" ] || { echo "missing ${_postgres_setup}; run ./source.org tangle first" >&2; exit 1; }
+if [ -n "${_fresh:-}" ]; then
+  docker rm -f ilx-test-postgres ilx-test-elasticsearch 2>/dev/null || true
+fi
+docker network create ${_test_network} >/dev/null 2>&1 || true  # already present from a previous run
+
+<<&wait-for>>
+
+# Start a sidecar, reusing a running one. (_fresh removes
+# both sidecars first, so the reuse paths below only fire
+# when reusing is wanted, i.e. the host harness.)
+ensure_sidecar() { # name, network alias, docker run args...
+  local name=$1 alias=$2; shift 2
+  local running
+  running=$(docker inspect -f '{{.State.Running}}' "${name}" 2>/dev/null || true)
+  if [ "${running}" = "true" ]; then
+    echo "sidecar ${name}: already running, reusing"
+  elif [ -n "${running}" ]; then
+    echo "sidecar ${name}: present but stopped, starting"
+    docker start "${name}"
+  else
+    docker run -d --name "${name}" --network "${_test_network}" --network-alias "${alias}" "$@"
+  fi
+}
+
+pg_port=${_pg_port:-15432}
+es_port=${_es_port:-19200}
+
+ensure_sidecar ilx-test-postgres postgres ${_publish:+-p "${pg_port}":5432} \
+  -v "${_pgpass_test}:/root/.pgpass-interlex:ro" \
+  -v "${_postgres_setup}:/usr/local/bin/postgres-setup.sh:ro" \
+  tgbugs/musl:postgresql bash /usr/local/bin/postgres-setup.sh
+wait_for postgres 60 docker exec ilx-test-postgres runuser -u postgres -- psql -tAc 'SELECT 1' || exit 1
+
+ensure_sidecar ilx-test-elasticsearch elasticsearch ${_publish:+-p "${es_port}":9200} \
+  -e discovery.type=single-node \
+  -e xpack.security.enabled=false \
+  -e xpack.security.enrollment.enabled=false \
+  -e cluster.routing.allocation.disk.threshold_enabled=false \
+  docker.elastic.co/elasticsearch/elasticsearch:9.5.1
+# ES takes a while to listen on 9200; poll its health
+# endpoint so pytest/worker do not get connection refused
+# on first run.
+wait_for elasticsearch 90 docker exec ilx-test-elasticsearch curl -sf -o /dev/null http://localhost:9200/_cluster/health || exit 1
+#+end_src
+
+# shared emacs batch helpers for the test harnesses:
+# tangle a config file, or resolve a named org-babel
+# reference from one
+#+name: &ilx-emacs-helpers
+#+begin_src bash
+ilx_emacs_tangle() { # config file to tangle
+  emacs --batch --eval "(require 'org)" \
+    --eval '(setq-default buffer-file-coding-system (quote utf-8-unix))' \
+    --eval '(org-babel-tangle-file (pop argv))' "$1"
+}
+ilx_emacs_ref() { # config file, named org-babel reference
+  emacs --batch --eval "(require 'org)" \
+    --eval '(progn (with-temp-buffer (insert-file-contents (pop argv)) (org-mode) (princ (org-babel-ref-resolve (pop argv)))))' \
+    "$1" "$2"
+}
+#+end_src
+
+# fill the test api user/key into config.org itself (not
+# just the tangled user-config.yaml): &ilx-setup-0-orch
+# re-tangles config.org, and a post-tangle fill would be
+# lost
+#+name: &stage-test-fills
+#+begin_src bash
+stage_test_fills() { # config.org file to fill
+  sed -i -e 's/^  test-api-user:$/  test-api-user: utest/' \
+         -e 's/^  interlex-test-api-key:$/  interlex-test-api-key:\n    path: interlex api tgbugs test-test/' \
+      "$1"
+}
+#+end_src
+
+# stage the test profile from the interlex checkout:
+# copy docs/config.example.org, uncomment the test section,
+# and drop the ssl_dhparam lines (the test profile has no
+# dhparam). Shared by &test-musl-interlex
+# and &podman-test-script; the callers tangle it as needed
+# and do their own secrets/fill steps afterwards.
+#+name: &stage-test-profile
+#+begin_src bash
+mkdir -p "${workdir}"
+# stage fresh: .pgpass-interlex only tangles when absent, so a
+# stale profile would keep the previous run's host/ports
+rm -rf "${workdir}/test" "${workdir}/test-host"
+cp "${repo}/docs/config.example.org" "${real_config}"
+sed -i 's/^\*\* COMMENT test$/\*\* test/' "${real_config}"
+# drop the ssl_dhparam lines from the staged config (the test
+# profile has no dhparam)
+sed -i '/ssl_dhparam/d' "${real_config}"
+#+end_src
+
+# shared cleanup of the test sidecars and their network
+#+name: &cleanup-sidecars
+#+begin_src bash
+cleanup_sidecars() {
+  docker info >/dev/null 2>&1 || { echo "cleanup: docker daemon unreachable" >&2; return 1; }
+  rc=0
+  for name in ilx-test-postgres ilx-test-elasticsearch; do
+    docker inspect "${name}" >/dev/null 2>&1 && { docker rm -f "${name}" || rc=1; }
+  done
+  docker network inspect ${_test_network} >/dev/null 2>&1 && { docker network rm ${_test_network} || rc=1; }
+  return "${rc}"
+}
+#+end_src
+
+# shared test driver prologue: resolve the checkout and the
+# staging directory
+#+name: &test-prologue
+#+begin_src bash
+if [ ! -f "${repo}/docs/config.example.org" ]; then
+  echo "no interlex checkout with the test profile at ${repo}; edit &cfg-dev-test-repo in source.org" >&2
+  exit 1
+fi
+workdir=scratch
+real_config="${workdir}/config.org"
+#+end_src
+
+# resolve the test network name from the staged config
+#+name: &resolve-test-network
+#+begin_src bash
+_test_network=$(ilx_cfg_ref '&cfg-test-network')
+[ -n "${_test_network}" ] || { echo "could not resolve &cfg-test-network from ${real_config}" >&2; exit 1; }
+#+end_src
+
 #+name: &test-musl-interlex
 #+begin_src screen
 # usage: test-interlex.sh [--cleanup | --only-cleanup | --image-only] [all | pytest | web | worker]
@@ -7405,7 +7561,7 @@ if changed:
 # container; test the installed image as built. The default mounts
 # the checkout over the installed package, sql, test, resources,
 # docs and rc file, so uninstalled edits are exercised.
-section=
+sections=()
 do_cleanup=
 only_cleanup=
 image_only=
@@ -7415,38 +7571,17 @@ for arg in "$@"; do
     --only-cleanup) only_cleanup=1 ;;
     --image-only) image_only=1 ;;
     -*) echo "test-interlex.sh: unknown option ${arg}" >&2; exit 1 ;;
-    ,*) if [ -z "${section}" ]; then section="${arg}"; fi ;;
+    *) sections+=("${arg}") ;;
   esac
 done
-section=${section:-all}
+[ "${#sections[@]}" -gt 0 ] || sections=(all)
 repo=<<&cfg-dev-test-repo()>>
-if [ ! -f "${repo}/docs/config.example.org" ]; then
-  echo "no interlex checkout with the test profile at ${repo}; edit &cfg-dev-test-repo in source.org" >&2
-  exit 1
-fi
-workdir=scratch
-real_config="${workdir}/config.org"
+<<&test-prologue>>
 
-ilx_cfg_ref() {
-  # resolve a named org-babel reference from the staged config.org
-  emacs --batch --eval "(require 'org)" \
-    --eval '(progn (with-temp-buffer (insert-file-contents (pop argv)) (org-mode) (princ (org-babel-ref-resolve (pop argv)))))' \
-    "${real_config}" "$1"
-}
+<<&ilx-emacs-helpers>>
+ilx_cfg_ref() { ilx_emacs_ref "${real_config}" "$1"; }
 
-cleanup_sidecars() {
-  docker info >/dev/null 2>&1 || { echo "test-interlex.sh: docker daemon unreachable" >&2; return 1; }
-  rc=0
-  for name in ilx-test-postgres ilx-test-elasticsearch; do
-    if docker inspect "${name}" >/dev/null 2>&1; then
-      docker rm -f "${name}" || rc=1
-    fi
-  done
-  if docker network inspect ${_test_network} >/dev/null 2>&1; then
-    docker network rm ${_test_network} || rc=1
-  fi
-  return "${rc}"
-}
+<<&cleanup-sidecars>>
 
 ilx_auth_get () {
   docker run --rm \
@@ -7458,35 +7593,34 @@ ilx_auth_get () {
 }
 
 ilx_db_ok () {
-  docker exec ilx-test-postgres sh -c '
-install -m 600 /root/.pgpass-interlex /tmp/.pgpass-probe &&
-PGPASSFILE=/tmp/.pgpass-probe psql --no-password -h postgres -U interlex-user -d "$1" -tAc "SELECT 1" >/dev/null 2>&1;
-rc=$?; rm -f /tmp/.pgpass-probe; exit ${rc}' _ "$1"
+  # feed the current pgpass in via stdin rather than using the
+  # startup mount: a reused sidecar may mount a file that
+  # staging has since deleted
+  docker exec -i ilx-test-postgres sh -c '
+cat > /tmp/.pgpass-probe &&
+install -m 600 /tmp/.pgpass-probe /tmp/.pgpass-probe.600 &&
+PGPASSFILE=/tmp/.pgpass-probe.600 psql --no-password -h postgres -U interlex-user -d "$1" -tAc "SELECT 1" >/dev/null 2>&1;
+rc=$?; rm -f /tmp/.pgpass-probe /tmp/.pgpass-probe.600; exit ${rc}' _ "$1" < "${_pgpass_test}"
 }
 
-mkdir -p "${workdir}"
-cp "${repo}/docs/config.example.org" "${real_config}"
-sed -i 's/^\*\* COMMENT test$/\*\* test/' "${real_config}"
-# drop the ssl_dhparam lines from the staged config (the test
-# profile has no dhparam)
-sed -i '/ssl_dhparam/d' "${real_config}"
-_test_network=$(ilx_cfg_ref '&cfg-test-network')
-[ -n "${_test_network}" ] || { echo "could not resolve &cfg-test-network from ${real_config}" >&2; exit 1; }
+<<&stage-test-profile>>
+<<&resolve-test-network>>
 if [ -n "${only_cleanup}" ] || [ -n "${do_cleanup}" ]; then
   cleanup_sidecars || exit $?
   if [ -n "${only_cleanup}" ]; then
     exit 0
   fi
 fi
-# tangle config files (bootstrap: produces ./test/ilx-setup-0-orch.sh)
-emacs --batch --eval "(require 'org)" \
-  --eval '(setq-default buffer-file-coding-system (quote utf-8-unix))' \
-  --eval '(org-babel-tangle-file (pop argv))' "${real_config}"
+# tangle the staged profile (produces ./test/ilx-setup-0-orch.sh)
+ilx_emacs_tangle "${real_config}"
 # generate test secrets for the test setup only: stage the tangled
 # gen-test-secrets.py into the test config dir and run it (real
 # setup processes have an equivalent step done by an operator)
 cp "$(pwd)/bin/gen-test-secrets.py" "${workdir}/test/config/gen-test-secrets.py"
-docker run --rm -v "$(pwd)/${workdir}/test/config:/config" -e SECRETS_FILE=/config/secrets-interlex.sxpr --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
+docker run --rm --user "${UID}:${UID}" -e HOME=/tmp -v "$(pwd)/${workdir}/test/config:/config" -e SECRETS_FILE=/config/secrets-interlex.sxpr --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
+# fill the api user/key into config.org before the re-tangle
+<<&stage-test-fills>>
+stage_test_fills "${real_config}"
 # run the canonical &ilx-setup-0-orch (pull, tangle, resolve profile)
 # rather than duplicating it here; the
 # block expects to run from the directory holding config.org
@@ -7505,45 +7639,16 @@ _entrypoints=$(pwd)/musl/interlex/entrypoints
 # --image-only leaves _test_repo unset: the ${x:+...} guards on
 # ilx_sitepkgs_mounts then skip the host-checkout shadow mounts
 _test_repo=""; [ -n "${image_only}" ] || _test_repo="${repo}"
-docker network inspect ${_test_network} >/dev/null 2>&1 || docker network create ${_test_network}
-pg_running=$(docker inspect -f '{{.State.Running}}' ilx-test-postgres 2>/dev/null || true)
-if [ "${pg_running}" = "true" ]; then
-  echo "sidecar postgres: already running, reusing"
-elif [ -n "${pg_running}" ]; then
-  echo "sidecar postgres: present but stopped, starting"
-  docker start ilx-test-postgres
-fi
-{ pg_ready=; for i in $(seq 1 60); do
-    docker exec ilx-test-postgres psql -U postgres -tAc 'SELECT 1' >/dev/null 2>&1 && { pg_ready=1; break; };
-    sleep 1;
-  done; }
-[ -n "${pg_ready}" ] || { echo "postgres did not become ready" >&2; exit 1; }
-ilx_main_db=$(ilx_auth_get 'db-database')
-ilx_test_db=$(ilx_auth_get 'test-database')
-[ -n "${ilx_main_db}" ] && [ -n "${ilx_test_db}" ] && [ "${ilx_main_db}" != "None" ] && [ "${ilx_test_db}" != "None" ] || { echo "could not resolve db-database / test-database from config" >&2; exit 1; }
-es_running=$(docker inspect -f '{{.State.Running}}' ilx-test-elasticsearch 2>/dev/null || true)
-if [ "${es_running}" = "true" ]; then
-  echo "sidecar elasticsearch: already running, reusing"
-elif [ -n "${es_running}" ]; then
-  echo "sidecar elasticsearch: present but stopped, starting"
-  docker start ilx-test-elasticsearch
-else
-  docker run -d --name ilx-test-elasticsearch --network ${_test_network} --network-alias elasticsearch \
-    -e discovery.type=single-node \
-    -e xpack.security.enabled=false \
-    -e xpack.security.enrollment.enabled=false \
-    -e cluster.routing.allocation.disk.threshold_enabled=false docker.elastic.co/elasticsearch/elasticsearch:9.5.1
-fi
-# ES takes a while to listen on 9200; poll its health endpoint so
-# pytest/worker do not get connection refused on first run.
-{ ready=; for i in $(seq 1 90); do
-    docker exec ilx-test-elasticsearch curl -sf -o /dev/null "http://localhost:9200/_cluster/health" && { ready=1; break; };
-    sleep 1;
-  done; }
-[ -n "${ready}" ] || { echo "elasticsearch did not become ready on 9200" >&2; exit 1; }
+_pgpass_test="${config_dir}/.pgpass-test"
+_postgres_setup="$(pwd)/bin/interlex-postgres-setup.sh"
+<<&test-sidecars>>
 
 es_index=$(ilx_auth_get 'es-prod-index')
 [ -n "${es_index}" ] && [ "${es_index}" != "None" ] || { echo "could not resolve es-prod-index from config" >&2; exit 1; }
+
+ilx_main_db=$(ilx_auth_get 'db-database')
+ilx_test_db=$(ilx_auth_get 'test-database')
+[ -n "${ilx_main_db}" ] && [ -n "${ilx_test_db}" ] && [ "${ilx_main_db}" != "None" ] && [ "${ilx_test_db}" != "None" ] || { echo "could not resolve db-database / test-database from config" >&2; exit 1; }
 
 # Run &ilx-setup-3-orch non-interactively (pgpass/secrets from the
 # environment; admin identity from the staged config.org). When the
@@ -7577,7 +7682,294 @@ ${_test_repo:+$(ilx_sitepkgs_mounts ${_test_repo})} \
 --rm \
 tgbugs/musl:interlex
 
-docker-run-ilx-test-local "${config_dir}" "${_test_repo}" "${section}"
+docker-run-ilx-test-local "${config_dir}" "${_test_repo}" "${sections[@]}"
+#+end_src
+
+# the real test configuration for &setup-podman-test: stage
+# the profile (alias values), make a bridge-valued -host
+# copy of config/ for the nested container, then bring up
+# the test sidecars. Called
+# from auto-test-setup-function (the stub in
+# &setup-podman-test) between &setup-podman-1 and
+# &setup-podman-2, so the -host profile is in place when
+# &ilx-setup-0b-orch tangles config.org and the sidecars
+# are up before step 3. Runs from the profile directory
+# (scratch/), sourced by the driver, so its exports are
+# visible to &setup-podman-2.
+#+name: &auto-test-setup
+#+begin_src bash :tangle ./bin/auto-test-setup.sh :mkdirp yes :noweb yes
+set -e
+<<&ilx-emacs-helpers>>
+<<&stage-test-fills>>
+stage_test_fills config.org
+# the canonical profile holds the network-alias values
+# (what &ilx-setup-0b-orch sets config_profile to); tangle it
+ilx_emacs_tangle config.org
+# generate test secrets for the profile
+cp "${dockerfiles_dir}/bin/gen-test-secrets.py" test/config/gen-test-secrets.py
+docker run --rm --user "${UID}:${UID}" -e HOME=/tmp -v "${dockerfiles_dir}/${workdir}/test/config:/config" -e SECRETS_FILE=/config/secrets-interlex.sxpr --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
+# the -host side (inside the nested container) reaches the
+# outer docker's sidecars on distinct host ports via
+# host.containers.internal. Make it by copying config.org,
+# editing the host/ports, and retangling; &ilx-setup-2-orch
+# transfers it for the nested container.
+_bridge_host=$(podman run --rm alpine:latest getent hosts host.containers.internal | awk '{print $1}')
+[ -n "${_bridge_host}" ] || { echo "could not resolve host.containers.internal" >&2; exit 1; }
+mkdir -p test-host
+cp config.org test-host/config.org
+sed -i -e "s/^: postgres$/: ${_bridge_host}/" \
+       -e "s/^: elasticsearch$/: ${_bridge_host}/" \
+       -e "s/^: 5432$/: ${_pg_port:-15432}/" \
+       -e "s/^: 9200$/: ${_es_port:-19200}/" test-host/config.org
+ilx_emacs_tangle test-host/config.org
+# the host tangle left the placeholder secrets; use the
+# generated ones (the nested container copies them into
+# .config/orthauth/ on first boot)
+cp test/config/secrets-interlex.sxpr test-host/test/config/secrets-interlex.sxpr
+# &ilx-setup-0b-orch keeps this unless already set; the
+# sourced &auto-test-setup runs before it, so this sticks
+config_profile_host=./test-host/test
+# fill the interlex-user password in both copies' pgpass
+# (resolve from ./config.org directly: the driver already
+# cd'd into the profile directory)
+test_pg_password=$(ilx_emacs_ref ./config.org '&cfg-test-pg-password')
+[ -n "${test_pg_password}" ] || { echo "could not resolve &cfg-test-pg-password" >&2; exit 1; }
+sed -i "s/interlex-user:TODO/interlex-user:${test_pg_password}/" test/config/.pgpass-interlex test-host/test/config/.pgpass-interlex
+# bring up the test sidecars on the orchestrator's docker,
+# using the shared &test-sidecars block (placed here by
+# &podman-test-script). _publish exposes postgres/ES on
+# distinct host ports (${_pg_port:-15432} / ${_es_port:-19200})
+# so host-side containers can reach them via
+# host.containers.internal
+_test_network=${_test_network:-} _pgpass_test="${dockerfiles_dir}/${workdir}/test/config/.pgpass-test" _postgres_setup="${_dockerfiles_dir}/bin/interlex-postgres-setup.sh" _publish=1 _fresh=1 ./test-sidecars.sh
+#+end_src
+
+# test the server, worker, and services containers: stop the
+# server started by setup step 6, then start each container
+# with its docker-run-ilx-* function and run the webworker
+# check inside it (the worker runs in its own container, so
+# the check runs with WEBWORKER_CHECK_NO_WORKER). Runs
+# inside the nested container, whose docker owns ilx-server;
+# the caller sets _cfg and _pgp (config and pgpass paths).
+#+name: &split-test
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :noweb yes :tangle ./scratch/split-test.sh :mkdirp yes
+set -e
+if [ -f /var/lib/interlex/workflow-funs-ilx.sh ]; then
+    source /var/lib/interlex/workflow-funs-ilx.sh
+else
+    source "$(dirname "${BASH_SOURCE[0]}")/workflow-funs-ilx.sh"
+fi
+# stop the server started by setup step 6; the tests below
+# start their own server/worker/services containers
+docker stop ilx-server >/dev/null 2>&1 || true
+# docker-run-ilx-server's trailing sleep+status check is racy;
+# the webworker check below polls properly, so tolerate it here
+docker-run-ilx-server || true
+start_worker() { # container name
+    # docker-run-ilx-worker runs in the foreground; run it in
+    # the background under a name and poll that container
+    # directly. Redirect its output: this function is called
+    # via $(...), and a background job inheriting the
+    # substitution's pipe would keep $(...) waiting for the
+    # container's lifetime.
+    docker-run-ilx-worker "${_cfg}" "${_pgp}" "$1" >/dev/null 2>&1 &
+    for _ in $(seq 1 30); do
+        docker exec "$1" pgrep -f 'interlex\.es\.index' >/dev/null 2>&1 && return 0
+        sleep 2
+    done
+    echo "worker $1 never started" >&2
+    return 1
+}
+echo "=== split: ilx-server + ilx-worker containers ==="
+start_worker ilx-worker-1
+docker exec ilx-server env WEBWORKER_CHECK_NO_WORKER=1 bash /etc/entrypoints/test/webworker-check.sh
+start_worker ilx-worker-2
+docker exec ilx-server env WEBWORKER_CHECK_NO_WORKER=1 bash /etc/entrypoints/test/webworker-check.sh --terms 100
+docker stop ilx-worker-1 ilx-worker-2 >/dev/null 2>&1 || true
+# ilx-services publishes the same 80/443 as ilx-server
+docker stop ilx-server >/dev/null 2>&1 || true
+echo "=== services: ilx-services container ==="
+docker-run-ilx-services "${_cfg}" "${_pgp}" || true
+docker exec ilx-services bash /etc/entrypoints/test/webworker-check.sh
+docker rm -f ilx-services >/dev/null
+#+end_src
+
+# docker-in-podman driver: stage the test profile, place the
+# tangled auto-test-setup.sh and test-sidecars.sh in the
+# profile directory, run setup-podman-test.sh, then run the
+# server/worker/services tests (shared split-test.sh, fed
+# into the nested container). Removals only on
+# --cleanup/--only-cleanup. --skip-setup reuses a running
+# nested container and goes straight to the split test (for
+# iterating on it during development).
+#+name: &cgroup-prep
+#+begin_src bash
+# cgroup delegation for the nested dockerd: on systems
+# without systemd the nested container's /sys/fs/cgroup
+# is not user-writable, and runc fails creating
+# /sys/fs/cgroup/docker. The cgroups section of
+# docs/config.example.org describes the root prep;
+# do it here when the user cgroup exists but the
+# session is not yet delegated, then move this
+# shell into the session cgroup (as root: a non-root
+# process cannot write cgroup.procs).
+# Linux only: on Windows the driver runs against
+# the podman machine, which handles cgroups itself
+if [ "$(uname -s)" = "Linux" ]; then
+USER_CGROUP=/sys/fs/cgroup/user.slice/user-$(id -u).slice
+# the shell must be in the session cgroup for podman
+# exec to write the container's cgroup.procs, even
+# when reusing a running nested container
+if [ -d "${USER_CGROUP}" ] && ! grep -q "/user-$(id -u).slice/session\$" /proc/$$/cgroup 2>/dev/null; then
+  if [ ! -d "${USER_CGROUP}/session" ]; then
+    # not yet delegated: run the one-time root prep
+    # and move this shell into the session as root
+    if ! command -v su >/dev/null; then
+      echo "cgroup delegation not set up and su is unavailable; see the cgroups section of docs/config.example.org" >&2
+      exit 1
+    fi
+    echo "The nested dockerd needs a delegated cgroup (see the cgroups section of docs/config.example.org); running the one-time root prep. You will be asked for the root password."
+    su root -s /bin/sh -c "USER_CGROUP=${USER_CGROUP} USER_NAME=$(id -un) DRIVER_PID=$$ sh -s" <<'EOF' || { echo "cgroup delegation prep failed; see the cgroups section of docs/config.example.org" >&2; exit 1; }
+rmdir "${USER_CGROUP}/session" 2>/dev/null || true
+echo "+cpu +memory +pids +io" > /sys/fs/cgroup/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/user.slice
+echo "+cpu +memory +pids +io" > /sys/fs/cgroup/user.slice/cgroup.subtree_control
+mkdir -p "${USER_CGROUP}"
+echo "+cpu +memory +pids +io" > "${USER_CGROUP}/cgroup.subtree_control"
+mkdir -p "${USER_CGROUP}/session"
+chown -R "${USER_NAME}" "${USER_CGROUP}"
+echo "${DRIVER_PID}" > "${USER_CGROUP}/session/cgroup.procs"
+EOF
+  elif ! echo $$ > "${USER_CGROUP}/session/cgroup.procs" 2>/dev/null \
+       || ! grep -q "/user-$(id -u).slice/session\$" /proc/$$/cgroup 2>/dev/null; then
+    # delegated, but the non-root move did not stick
+    # (a user write is accepted but silently ignored):
+    # move this shell into the session as root
+    if ! command -v su >/dev/null; then
+      echo "cgroup delegation is set up but su is unavailable; see the cgroups section of docs/config.example.org" >&2
+      exit 1
+    fi
+    echo "The nested dockerd needs this shell in the delegated session cgroup (see the cgroups section of docs/config.example.org). You will be asked for the root password."
+    su root -s /bin/sh -c "echo $$ > ${USER_CGROUP}/session/cgroup.procs" || { echo "could not move this shell into the session cgroup; see the cgroups section of docs/config.example.org" >&2; exit 1; }
+  fi
+fi
+fi
+#+end_src
+
+#+name: &podman-test-script
+#+begin_src bash :tangle ./bin/test-podman.sh :mkdirp yes :noweb yes :shebang "#!/usr/bin/env bash"
+set -euo pipefail
+export MSYS_NO_PATHCONV=1  # keep -v host paths literal under Git Bash
+# usage: test-podman.sh [--cleanup | --only-cleanup | --skip-setup | --image-only]
+# --image-only: do not mount the local entrypoints or interlex
+# checkout into the nested container; the server and worker
+# containers use the image's installed copies instead
+repo=<<&cfg-dev-test-repo()>>
+<<&test-prologue>>
+# host ports for the nested container's server and for the
+# test sidecars; override in the environment if something
+# collides. The nested container forwards the server's
+# ports on high ports (pasta cannot bind <1024); 8/10-orch
+# curl them.
+export _podman_port_http=${_podman_port_http:-18080}
+export _podman_port_https=${_podman_port_https:-18443}
+export _pg_port=${_pg_port:-15432}
+export _es_port=${_es_port:-19200}
+export _curl_port_http=${_podman_port_http}
+export _curl_port_https=${_podman_port_https}
+# the pasta-forwarded ports are reachable from the host shell
+# but not from a --network host container in the distro
+# netns, so 8/10-orch curl plainly here
+export _curl_run=curl
+dockerfiles_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "${dockerfiles_dir}"
+<<&cgroup-prep>>
+<<&ilx-emacs-helpers>>
+ilx_cfg_ref() { ilx_emacs_ref "${real_config}" "$1"; }
+<<&stage-test-profile>>
+# tangle the staged profile (produces test/setup-podman-test.sh)
+ilx_emacs_tangle "${real_config}"
+# mount the tangled entrypoints and the checkout into the
+# nested container at these same paths, and pass them into its
+# shells, so the workflow functions mount fresh entrypoints and
+# the checkout's package over the image's copies; --image-only
+# leaves both unset, so the ${x:+...} guards use the image's
+# installed entrypoints and package instead
+image_only=
+export _entrypoints="" _test_repo=""
+if [ -z "${image_only}" ]; then
+  export _entrypoints="${dockerfiles_dir}/musl/interlex/entrypoints"
+  export _test_repo="${repo}"
+fi
+export _dockerfiles_dir="${dockerfiles_dir}"
+# scratch for the server containers (ontologies,
+# interlex-load): bind it from the podman host into the
+# nested container, so the nested dockerd's -v
+# /tmp/ilx-scratch/... mounts source from here rather
+# than the nested container's local filesystem
+_scratch_dir="${dockerfiles_dir}/${workdir}/ilx-scratch"
+mkdir -p "${_scratch_dir}"
+export _scratch_dir
+# apk package cache for the nested container, so
+# &ilx-setup-podman-1-host installs from the local cache
+# after the first run
+_apk_cache="${dockerfiles_dir}/${workdir}/apk-cache"
+mkdir -p "${_apk_cache}"
+export _apk_cache
+<<&resolve-test-network>>
+export _test_network
+export ILX_FORTEST=1 ILX_PGPASS="${dockerfiles_dir}/${workdir}/test/config/.pgpass-test" ILX_SEC_PATH="${dockerfiles_dir}/${workdir}/test/config/secrets-interlex.sxpr"
+# put the tangled test scripts where setup-podman-test.sh
+# (and auto-test-setup.sh) expect them: the profile directory
+for _tangled in auto-test-setup.sh test-sidecars.sh; do
+  [ -f "${dockerfiles_dir}/bin/${_tangled}" ] || { echo "missing ${dockerfiles_dir}/bin/${_tangled}; run ./source.org tangle first" >&2; exit 1; }
+  cp "${dockerfiles_dir}/bin/${_tangled}" "${workdir}/${_tangled}"
+done
+do_cleanup=
+only_cleanup=
+skip_setup=
+image_only=
+for arg in "$@"; do
+  case "${arg}" in
+    --cleanup) do_cleanup=1 ;;
+    --only-cleanup) only_cleanup=1 ;;
+    --skip-setup) skip_setup=1 ;;
+    --image-only) image_only=1 ;;
+    -*) echo "test-podman.sh: unknown option ${arg}" >&2; exit 1 ;;
+  esac
+done
+<<&cleanup-sidecars>>
+cleanup() {
+  [ -n "${container_id:-}" ] && podman container exists ${container_id} 2>/dev/null && podman rm -f ${container_id} || true
+  # keep nested-docker-data: it is the nested dockerd's
+  # image store, and removing it forces a re-pull of
+  # tgbugs/musl:interlex on every run
+  cleanup_sidecars || true
+}
+if [ -n "${only_cleanup}" ] || [ -n "${do_cleanup}" ]; then
+  container_id=$(podman ps -aq --filter name=^ilx-nested$ | head -1)
+  cleanup
+  if [ -n "${only_cleanup}" ]; then
+    exit 0
+  fi
+fi
+# do not leave a nested container squatting on the shared
+# nested-docker-data volume after a failed run
+trap '[ -n "${container_id:-}" ] && podman rm -f ${container_id} 2>/dev/null || true' ERR
+# the sourced setup scripts stamp the profile into PS1
+PS1=${PS1:-\$ }
+cd "${workdir}"
+if [ -n "${skip_setup}" ]; then
+  container_id=$(podman ps -q --filter name=^ilx-nested$ | head -1)
+  [ -n "${container_id}" ] || { echo "no running nested container; run without --skip-setup first" >&2; exit 1; }
+else
+  source ./test/setup-podman-test.sh
+fi
+# server/worker/services tests inside the nested daemon
+# (shared split-test.sh; stops the setup server first)
+podman exec -i -e _cfg=/var/lib/interlex/config -e _pgp=/var/lib/interlex/config/.pgpass-test -e _entrypoints=${_entrypoints:-} -e _test_repo=${_test_repo:-} -e ILX_FORTEST=${ILX_FORTEST:-} ${container_id} bash -s < ./split-test.sh
+echo "podman test: server, worker and services OK"
 #+end_src
 
 #+name: &interlex-test-script
@@ -7686,7 +8078,6 @@ printf "\\set pw '%s'\nALTER USER postgres PASSWORD :'pw';\n" "${esc}" | runuser
 
 tail -f /dev/null
 #+end_src
-
 
 *** build
 #+name: &musl-build-interlex
@@ -8030,7 +8421,46 @@ webworker; named args run only those sections. Web checks the
 interlex+nginx lifecycle; worker checks the interlex-es-index
 lifecycle, including restart and TERM shutdown.
 #+header: :shebang "#!/usr/bin/env bash"
-#+begin_src bash :tangle ./musl/interlex/entrypoints/test.sh :mkdirp yes
+#+name: &webworker-check
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :tangle ./musl/interlex/entrypoints/test/webworker-check.sh :mkdirp yes :noweb yes
+set -u
+
+# Verify only: the services are started by the container
+# entrypoints (server.sh, worker.sh, services.sh) via the
+# docker-run-ilx-* functions, or by test.sh's run_webworker.
+# Poll until each is ready (an rc-service start call returns
+# before the service is ready, so a single immediate status
+# check races), then run the post/index check.
+<<&wait-for>>
+
+wait_for "interlex socket" 40 test -S /run/interlex/socket || exit 1
+# rc-service status exits 0 when the service is started
+wait_for "nginx started" 30 rc-service nginx status || exit 1
+
+# WEBWORKER_CHECK_NO_WORKER: the worker runs in its own
+# container (the split-server/worker test).
+if [ -z "${WEBWORKER_CHECK_NO_WORKER:-}" ]; then
+    wait_for "worker started" 30 rc-service interlex-es-index status || exit 1
+    wait_for "worker process" 60 pgrep -f 'interlex\.es\.index' || exit 1
+fi
+
+# ingest writes under /tmp/interlex-load as the interlex user.
+# The server container bind-mounts it from the host; do not
+# create or chown it here -- that would hide a missing or
+# mis-owned mount. If it does not exist yet, the single
+# container test can still create it in world-writable /tmp.
+if [ -d /tmp/interlex-load ]; then
+    runuser -u interlex -- test -w /tmp/interlex-load || { echo "webworker: /tmp/interlex-load exists but is not writable by interlex (bind mount missing or wrong owner)"; exit 1; }
+fi
+
+# POST + ES poll live in webworker.py (JSON, 303, polling)
+runuser -u interlex -- python /etc/entrypoints/test/webworker.py "$@" || { echo "webworker: post/index check failed"; exit 1; }
+echo "webworker: new term and ontology ingested and indexed by worker"
+#+end_src
+
+#+header: :shebang "#!/usr/bin/env bash"
+#+begin_src bash :tangle ./musl/interlex/entrypoints/test.sh :mkdirp yes :noweb yes :noweb-prefix no
 set -u
 
 # Sections: pytest (suite against the test database), web
@@ -8192,24 +8622,17 @@ run_worker() {
 run_webworker() {
     section "web+worker: post a term and ingest an ontology, verify indexing"
 
+    # Start the stack (the lifecycle assertions live here);
+    # the shared check only verifies readiness and runs
+    # webworker.py. Keep the worker start output visible:
+    # configcheck failures are the usual reason it does not
+    # start.
     rc-service interlex start >/dev/null 2>&1
-    if wait_for_socket; then ok "interlex started (socket present)"; else bad "interlex socket never appeared"; fi
     rc-service nginx start >/dev/null 2>&1
-    if rc-service nginx status 2>/dev/null | grep -q started; then ok "nginx started"; else bad "nginx not started"; fi
     rc-service interlex-es-index start
-    if rc-service interlex-es-index status 2>/dev/null | grep -q started; then ok "worker started"; else bad "worker not started"; fi
-    sleep 3
-    if worker_running; then ok "worker process running"; else bad "worker process not running"; fi
-    if ! worker_running; then
-        # Without a running worker the post/ingest check and the
-        # shutdown checks below are meaningless; report and stop
-        # here instead of failing them all downstream.
-        bad "worker not running; skipping post/index check and shutdown checks"
-        return
-    fi
-
-    # POST + ES poll live in webworker.py (JSON, 303, polling)
-    if runuser -u interlex -- python /etc/entrypoints/webworker.py; then
+    if ( WEBWORKER_CHECK_INGEST=1
+<<&webworker-check>>
+    ); then
         ok "new term and ontology ingested and indexed by worker"
     else
         bad "web+worker post/index check failed"
@@ -8263,7 +8686,7 @@ Post a new term to the live web endpoint and verify the worker
 indexes it.  Run by test.sh's webworker section (not pytest) as
 the interlex user; the ES target is the worker's own conf.d.
 #+header: :shebang "#!/usr/bin/env python"
-#+begin_src python :tangle ./musl/interlex/entrypoints/webworker.py :mkdirp yes
+#+begin_src python :tangle ./musl/interlex/entrypoints/test/webworker.py :mkdirp yes
 #!/usr/bin/env python
 """web+worker end-to-end check, run by test.sh (not pytest): create a
 throwaway user over HTTP, associate a mock ORCID over HTTP, mint an
@@ -8278,6 +8701,7 @@ Needs the test profile's email-verify: false and orcid-mock: true
 (association redirects straight to the landing URL with a
 generated code)."""
 
+import os
 import secrets
 import sys
 import time
@@ -8386,12 +8810,9 @@ ex:TestThing a owl:Class ;
     return ok
 
 
-def main():
-    session = requests.Session()
-    session.verify = False  # self-signed test certificate
-
-    # create a throwaway user; the POST logs in a fresh session, which
-    # the association and api-token-new calls below need
+def make_test_user(session):
+    """Create a throwaway user, associate a mock ORCID, mint an
+    API token; return (username, token)."""
     username = f'wwtest-{secrets.token_hex(4)}'
     resp = session.post(
         f'{BASE}/u/ops/user-new',
@@ -8420,9 +8841,10 @@ def main():
         headers={'Accept': 'application/json'}, timeout=30)
     if resp.status_code != 201:
         sys.exit(f'POST api-token-new returned {resp.status_code}: {resp.text[:200]!r}')
-    token = resp.json()['key']
+    return username, resp.json()['key']
 
-    label = f'webworker test term {uuid.uuid4().hex[:8]}'
+
+def post_term(session, username, token, label, etype='owl:Class'):
     url = f'{BASE}/{username}/priv/entity-new'
     resp = session.get(url, headers={'Authorization': f'Bearer {token}'},
                        timeout=30)
@@ -8430,49 +8852,120 @@ def main():
         sys.exit(f'GET {url} returned {resp.status_code}')
     resp = session.post(
         url,
-        json={'rdf-type': 'owl:Class', 'label': label,
+        json={'rdf-type': etype, 'label': label,
               'exact': [f'{label} one']},
         headers={'Authorization': f'Bearer {token}',
                  'Accept': 'application/json'}, timeout=30,
         allow_redirects=False)  # keep the 303 (term created)
     if resp.status_code != 303:
         sys.exit(f'POST {url} returned {resp.status_code}, expected 303')
-    t0 = time.monotonic()
-    print(f'posted new term {label!r} -> {resp.headers.get("Location")}')
+    return resp.headers.get('Location')
+
+
+def _poll_es(es, query, describe, polls=30, interval=1):
+    """POST query to ES until describe(hits) returns a truthy
+    result; return it, or None after polls."""
+    for _ in range(polls):
+        try:
+            resp = requests.post(f'{es}/_search', json=query, timeout=5)
+            result = describe(resp.json()['hits']['hits'])
+            if result:
+                return result
+        except Exception:
+            pass
+        time.sleep(interval)
+    return None
+
+
+def wait_for_label(es, index, label, t0, polls=30):
+    """Poll ES until a document carries this label; return True if seen."""
+    def describe(hits):
+        for hit in hits:
+            if hit['_source'].get('label') == label:
+                return hit
+        return None
+    hit = _poll_es(es, {'query': {'match_phrase': {'label': label}},
+                        'size': 10}, describe, polls=polls, interval=2)
+    if hit:
+        print(f"indexed in ES ({index}) "
+              f"in {time.monotonic() - t0:.1f}s: "
+              f"label {label!r} in _source of {hit['_id']}")
+        return True
+    print(f'FAIL: label {label!r} not indexed in ES')
+    return False
+
+
+def _session():
+    session = requests.Session()
+    session.verify = False  # self-signed test certificate
+    return session
+
+
+def _es_url():
+    conf = read_worker_conf()
+    return f"http://{conf['ES_HOST']}:{conf['ES_PORT']}/{conf['ES_INDEX']}", conf
+
+
+def main():
+    session = _session()
+    username, token = make_test_user(session)
+
+    label = f'webworker test term {uuid.uuid4().hex[:8]}'
+    loc = post_term(session, username, token, label)
+    print(f'posted new term {label!r} -> {loc}')
 
     # poll ES until the indexed document's JSON carries the
     # posted label (a hit count alone does not prove that)
-    conf = read_worker_conf()
-    es = f"http://{conf['ES_HOST']}:{conf['ES_PORT']}/{conf['ES_INDEX']}"
-    query = {'query': {'match_phrase': {'label': label}}, 'size': 10}
-    indexed = False
-    for _ in range(30):
-        try:
-            resp = requests.post(f'{es}/_search', json=query, timeout=5)
-            for hit in resp.json()['hits']['hits']:
-                if hit['_source'].get('label') == label:
-                    print(f"indexed in ES ({conf['ES_INDEX']}) "
-                          f"in {time.monotonic() - t0:.1f}s: "
-                          f"label {label!r} in _source of {hit['_id']}")
-                    indexed = True
-                    break
-        except Exception:
-            pass
-        if indexed:
-            break
-        time.sleep(2)
+    es, conf = _es_url()
+    t0 = time.monotonic()
+    indexed = wait_for_label(es, conf['ES_INDEX'], label, t0)
     if not indexed:
         # report and continue: an entity-new failure should not
         # prevent the ontology-ingest check from running; the
         # section fails at the end if either check failed
         print(f'FAIL: new term {label!r} not indexed in ES after POST')
 
-    ok = indexed and check_ontology_ingest(username, conf)
+    # the ontology ingest is slow; only run it when
+    # WEBWORKER_CHECK_INGEST is set (the docker harness sets
+    # it; the podman split test leaves it unset)
+    ok = indexed and (check_ontology_ingest(username, conf)
+                      if os.environ.get('WEBWORKER_CHECK_INGEST') else True)
     sys.exit(0 if ok else 1)
 
 
+def load_main(count):
+    """Post `count` terms as one user and verify all are indexed.
+    Used by the split-server/worker test with several worker
+    containers draining the same queue."""
+    session = _session()
+    username, token = make_test_user(session)
+    token_hex = secrets.token_hex(4)
+    labels = [f'webworker-load-{token_hex}-{i:03d}' for i in range(count)]
+    t0 = time.monotonic()
+    for label in labels:
+        post_term(session, username, token, label)
+    print(f'posted {count} terms as {username}')
+
+    es, conf = _es_url()
+    # one search on the shared label prefix; require every posted
+    # label to appear in the indexed documents
+    def describe(hits):
+        found = {hit['_source'].get('label') for hit in hits}
+        return True if set(labels) <= found else None
+    if _poll_es(es, {'query': {'match_phrase': {'label': f'webworker-load-{token_hex}'}},
+                     'size': count + 10}, describe, polls=60):
+        print(f'all {count} terms indexed in ES '
+              f'({conf["ES_INDEX"]}) in {time.monotonic() - t0:.1f}s')
+        return
+    print(f'FAIL: not all {count} terms indexed in ES after POST')
+    sys.exit(1)
+
+
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) > 2 and sys.argv[1] == '--terms':
+        load_main(int(sys.argv[2]))
+    else:
+        main()
 #+end_src
 
 **** passwords
