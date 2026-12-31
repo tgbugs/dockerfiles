@@ -7386,6 +7386,53 @@ if 'test' not in api:
 if 'test-test' not in api:
     api['test-test'] = gen_key('p')
     changed = True
+# the test passwords come from the test-passwords
+# side-channel file (generated and persisted by the
+# test harnesses, mounted read-only at
+# TEST_PASSWORDS_FILE). Read them from the file, not
+# the environment, so no password appears in the
+# container env or a command line.
+pws = {}
+_pwfile = os.environ.get('TEST_PASSWORDS_FILE')
+if _pwfile and os.path.exists(_pwfile):
+    for _line in open(_pwfile):
+        if '=' in _line:
+            _k, _, _v = _line.rstrip('\n').partition('=')
+            pws[_k] = _v
+if pws.get('elasticsearch') and blob.get('scicrunch', {}).get('elasticsearch', {}).get('interlex') in (None, 'TODO'):
+    blob.setdefault('scicrunch', {}).setdefault('elasticsearch', {})['interlex'] = pws['elasticsearch']
+    changed = True
+# fill the pgpass files in the config dir from the same
+# file (only when the marker is still present, so a
+# re-run against an already-filled profile is a no-op)
+_config_dir = os.path.dirname(sf)
+def _fill_pgpass(name, replacements):
+    path = os.path.join(_config_dir, name)
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    # write via a mkstemp file (0600) and rename, like the
+    # secrets file above
+    fd, tmp = tempfile.mkstemp(dir=_config_dir,
+                               prefix='.' + name + '-', suffix='.tmp')
+    with os.fdopen(fd, 'w') as f:
+        f.write(text)
+    os.replace(tmp, path)
+if pws.get('interlex-user'):
+    _fill_pgpass('.pgpass-interlex',
+                 {'interlex-user:TODO': f"interlex-user:{pws['interlex-user']}"})
+_test_repl = {}
+if pws.get('postgres'):
+    _test_repl[':postgres:interlex_password'] = f":postgres:{pws['postgres']}"
+if pws.get('interlex-user'):
+    _test_repl[':interlex-user:interlex_password'] = f":interlex-user:{pws['interlex-user']}"
+if pws.get('interlex-admin'):
+    _test_repl[':interlex-admin:interlex_password'] = f":interlex-admin:{pws['interlex-admin']}"
+_fill_pgpass('.pgpass-test', _test_repl)
 if changed:
     # write via a mkstemp file (unique name, created 0600) and rename
     # it over sf: writing sf directly and chmodding after leaves a
@@ -7412,7 +7459,8 @@ wait_for() { # description, tries, predicate...
 }
 #+end_src
 
-# bring up the postgres and elasticsearch test sidecars on
+# The test sidecars -- helper containers running
+# Postgres and Elasticsearch -- on
 # ${_test_network}, reusing already-running containers. Shared
 # by &test-musl-interlex (inline) and &auto-test-setup (via
 # ./test-sidecars.sh, placed in the profile directory by
@@ -7434,9 +7482,11 @@ docker network create ${_test_network} >/dev/null 2>&1 || true  # already presen
 
 <<&wait-for>>
 
-# Start a sidecar, reusing a running one. (_fresh removes
-# both sidecars first, so the reuse paths below only fire
-# when reusing is wanted, i.e. the host harness.)
+# Start a helper container, reusing a running one.
+# (_fresh removes both helper containers first, so the
+# reuse paths below only run when reusing is wanted --
+# the docker harness, which keeps the helper containers
+# between runs.)
 ensure_sidecar() { # name, network alias, docker run args...
   local name=$1 alias=$2; shift 2
   local running
@@ -7462,14 +7512,21 @@ wait_for postgres 60 docker exec ilx-test-postgres runuser -u postgres -- psql -
 
 ensure_sidecar ilx-test-elasticsearch elasticsearch ${_publish:+-p "${es_port}":9200} \
   -e discovery.type=single-node \
-  -e xpack.security.enabled=false \
+  -e xpack.security.enabled=true \
   -e xpack.security.enrollment.enabled=false \
+  -e xpack.security.http.ssl.enabled=false \
+  -e xpack.security.transport.ssl.enabled=false \
+  -e ELASTIC_PASSWORD="${_es_password}" \
   -e cluster.routing.allocation.disk.threshold_enabled=false \
   docker.elastic.co/elasticsearch/elasticsearch:9.5.1
 # ES takes a while to listen on 9200; poll its health
 # endpoint so pytest/worker do not get connection refused
-# on first run.
-wait_for elasticsearch 90 docker exec ilx-test-elasticsearch curl -sf -o /dev/null http://localhost:9200/_cluster/health || exit 1
+# on first run. ${_curl_auth} carries whatever curl
+# auth the caller wants for querying (e.g. -u user:pass
+# or -H 'Authorization: Bearer ...'); unset means an
+# open cluster. Index updates go through interlex.es.ops
+# with the es-settings credentials, which may differ.
+wait_for elasticsearch 90 docker exec ilx-test-elasticsearch curl -sf ${_curl_auth} -o /dev/null http://localhost:9200/_cluster/health || exit 1
 #+end_src
 
 # shared emacs batch helpers for the test harnesses:
@@ -7487,6 +7544,84 @@ ilx_emacs_ref() { # config file, named org-babel reference
     --eval '(progn (with-temp-buffer (insert-file-contents (pop argv)) (org-mode) (princ (org-babel-ref-resolve (pop argv)))))' \
     "$1" "$2"
 }
+#+end_src
+
+# the test password, generated once and persisted in a
+# file outside the staged profile (which is rebuilt every
+# run) so reusing an existing database keeps working
+# across runs, whichever harness created the containers
+# the test passwords, generated once each and persisted
+# as key=value lines in one file outside the staged
+# profile (which is rebuilt every run) so reusing the
+# helper containers keeps working across runs, whichever
+# harness created them. The helper containers are always
+# cleaned up together, so one file serves both.
+#+name: &test-password-script
+#+begin_src python :tangle ./bin/test-passwords.py :mkdirp yes :shebang "#!/usr/bin/env python"
+"""Generate and persist the test passwords.
+
+Usage: test-passwords.py PASSWORD-FILE KEY...
+
+The file holds one key=value line per password. All
+listed keys are minted in one go: if the
+file already exists and is non-empty, refuse to
+generate anything. New files are created 0600 before
+anything is written.
+"""
+import os
+import secrets
+import sys
+
+PATH, KEYS = sys.argv[1], sys.argv[2:]
+if not KEYS:
+    sys.exit('usage: test-passwords.py PASSWORD-FILE KEY...')
+if os.path.exists(PATH) and os.path.getsize(PATH) > 0:
+    sys.exit(f'{PATH} already exists and is non-empty; '
+             'refusing to generate')
+fd = os.open(PATH, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+with os.fdopen(fd, 'a') as fh:
+    for key in KEYS:
+        fh.write(f'{key}={secrets.token_hex(10)}\n')
+#+end_src
+
+#+name: &test-password
+#+begin_src bash
+# mint the test passwords into the password file; the
+# caller reads the values back from the file itself
+# (minting and reading stay separate)
+test_passwords() { # password file, keys...
+  local _file
+  _file=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+  shift
+  # run in the container (like gen-test-secrets.py) so the
+  # host python setup does not matter; touch the file first
+  # so the bind mount is a file, not a new directory. Only
+  # mint when the file is absent or empty: a non-empty file
+  # already holds the passwords (the script refuses to
+  # generate into one)
+  [ -f "$_file" ] || (umask 077; : > "$_file")
+  if [ ! -s "$_file" ]; then
+    docker run --rm --user "${UID}:${UID}" -e HOME=/tmp \
+      -v "${dockerfiles_dir}/bin/test-passwords.py:/test-passwords.py:ro" \
+      -v "$_file:/test-passwords:rw" \
+      --entrypoint /usr/bin/python tgbugs/musl:interlex \
+      /test-passwords.py /test-passwords "$@" >/dev/null
+  fi
+}
+#+end_src
+
+# suppress xtrace while handling the curl auth and the
+# helper container's ELASTIC_PASSWORD: set -x would print
+# them in
+# assignments and command lines
+#+name: &xtrace-off
+#+begin_src bash
+if [ -o xtrace ]; then set +x; _xtrace_was=1; else _xtrace_was=; fi
+#+end_src
+
+#+name: &xtrace-on
+#+begin_src bash
+if [ -n "${_xtrace_was:-}" ]; then set -x; fi
 #+end_src
 
 # fill the test api user/key into config.org itself (not
@@ -7521,10 +7656,14 @@ sed -i 's/^\*\* COMMENT test$/\*\* test/' "${real_config}"
 sed -i '/ssl_dhparam/d' "${real_config}"
 #+end_src
 
-# shared cleanup of the test sidecars and their network
+# shared cleanup of the test helper containers and their
+# network
 #+name: &cleanup-sidecars
 #+begin_src bash
 cleanup_sidecars() {
+  # the persisted test passwords are only valid for the
+  # containers being removed; drop them with the containers
+  rm -f "${workdir}/.test-passwords"
   docker info >/dev/null 2>&1 || { echo "cleanup: docker daemon unreachable" >&2; return 1; }
   rc=0
   for name in ilx-test-postgres ilx-test-elasticsearch; do
@@ -7576,6 +7715,7 @@ for arg in "$@"; do
 done
 [ "${#sections[@]}" -gt 0 ] || sections=(all)
 repo=<<&cfg-dev-test-repo()>>
+dockerfiles_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 <<&test-prologue>>
 
 <<&ilx-emacs-helpers>>
@@ -7594,7 +7734,8 @@ ilx_auth_get () {
 
 ilx_db_ok () {
   # feed the current pgpass in via stdin rather than using the
-  # startup mount: a reused sidecar may mount a file that
+  # startup mount: a reused helper container may mount a
+# file that
   # staging has since deleted
   docker exec -i ilx-test-postgres sh -c '
 cat > /tmp/.pgpass-probe &&
@@ -7616,8 +7757,10 @@ ilx_emacs_tangle "${real_config}"
 # generate test secrets for the test setup only: stage the tangled
 # gen-test-secrets.py into the test config dir and run it (real
 # setup processes have an equivalent step done by an operator)
-cp "$(pwd)/bin/gen-test-secrets.py" "${workdir}/test/config/gen-test-secrets.py"
-docker run --rm --user "${UID}:${UID}" -e HOME=/tmp -v "$(pwd)/${workdir}/test/config:/config" -e SECRETS_FILE=/config/secrets-interlex.sxpr --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
+cp "${dockerfiles_dir}/bin/gen-test-secrets.py" "${workdir}/test/config/gen-test-secrets.py"
+<<&test-password>>
+test_passwords "${dockerfiles_dir}/${workdir}/.test-passwords" postgres interlex-admin interlex-user elasticsearch
+docker run --rm --user "${UID}:${UID}" -e HOME=/tmp -v "${dockerfiles_dir}/${workdir}/test/config:/config" -v "${dockerfiles_dir}/${workdir}/.test-passwords:/test-passwords:ro" -e SECRETS_FILE=/config/secrets-interlex.sxpr -e TEST_PASSWORDS_FILE=/test-passwords --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
 # fill the api user/key into config.org before the re-tangle
 <<&stage-test-fills>>
 stage_test_fills "${real_config}"
@@ -7628,19 +7771,19 @@ PS1=${PS1:-\$ }
 pushd "${workdir}" >/dev/null && source ./test/ilx-setup-0-orch.sh
 popd >/dev/null
 config_dir=$(realpath "${workdir}/test/config")
-# fill in the staged test config
-test_pg_password=$(ilx_cfg_ref '&cfg-test-pg-password')
-[ -n "${test_pg_password}" ] || { echo "could not resolve &cfg-test-pg-password from ${real_config}" >&2; exit 1; }
-## pgpass interlex-user password
-sed -i "s/interlex-user:TODO/interlex-user:${test_pg_password}/" "${config_dir}/.pgpass-interlex"
+
 source "${workdir}/test/workflow-funs-ilx.sh"
 # set _entrypoints so they are mounted by docker-run-ilx-* functions
-_entrypoints=$(pwd)/musl/interlex/entrypoints
+_entrypoints=${dockerfiles_dir}/musl/interlex/entrypoints
 # --image-only leaves _test_repo unset: the ${x:+...} guards on
 # ilx_sitepkgs_mounts then skip the host-checkout shadow mounts
 _test_repo=""; [ -n "${image_only}" ] || _test_repo="${repo}"
 _pgpass_test="${config_dir}/.pgpass-test"
-_postgres_setup="$(pwd)/bin/interlex-postgres-setup.sh"
+_postgres_setup="${dockerfiles_dir}/bin/interlex-postgres-setup.sh"
+<<&xtrace-off>>
+_es_password=$(sed -n 's/^elasticsearch=//p' "${dockerfiles_dir}/${workdir}/.test-passwords")
+[ -n "${_es_password}" ] || { echo "could not read elasticsearch password from ${dockerfiles_dir}/${workdir}/.test-passwords" >&2; exit 1; }
+_curl_auth="-u elastic:${_es_password}"
 <<&test-sidecars>>
 
 es_index=$(ilx_auth_get 'es-prod-index')
@@ -7652,21 +7795,30 @@ ilx_test_db=$(ilx_auth_get 'test-database')
 
 # Run &ilx-setup-3-orch non-interactively (pgpass/secrets from the
 # environment; admin identity from the staged config.org). When the
-# databases are already provisioned, skip it and provision the ES
-# index here instead: setup-es --create refuses an existing index,
-# so only provision when absent.
+# databases are already provisioned, skip the provisioning steps
+# and provision the ES index here instead: setup-es --create
+# refuses an existing index, so only provision when absent.
+# gen-test-secrets.py mints fresh test api keys on every run,
+# though, so seed the admin/test user from the fresh secrets in
+# the skip branch too (&ilx-setup-3-admin, as in setup-3), or
+# the database keeps the previous run's key and authenticated
+# routes fail with 400.
+
+export ILX_FORTEST=1 ILX_PGPASS="${config_dir}/.pgpass-test" ILX_SEC_PATH="${config_dir}/secrets-interlex.sxpr"
 if ! { ilx_db_ok "${ilx_main_db}" && ilx_db_ok "${ilx_test_db}"; }; then
   echo "sidecar postgres: databases not provisioned; running &ilx-setup-3-orch non-interactively"
-  export ILX_FORTEST=1 ILX_PGPASS="${config_dir}/.pgpass-test" ILX_SEC_PATH="${config_dir}/secrets-interlex.sxpr"
   pushd "${workdir}" >/dev/null && source ./test/ilx-setup-3-orch.sh
   popd >/dev/null
-  unset ILX_FORTEST ILX_PGPASS ILX_SEC_PATH
 else
-  have_index=$(docker exec ilx-test-elasticsearch curl -s "http://localhost:9200/_cat/indices/${es_index}?h=index" 2>/dev/null || true)
+  have_index=$(docker exec ilx-test-elasticsearch curl -s ${_curl_auth} "http://localhost:9200/_cat/indices/${es_index}?h=index" 2>/dev/null || true)
   if [ "${have_index}" != "${es_index}" ]; then
     docker-run-ilx-setup-es "${config_dir}" "${config_dir}/.pgpass-test"
   fi
+  pushd "${workdir}" >/dev/null && source ./test/ilx-setup-3-admin.sh
+  popd >/dev/null
 fi
+<<&xtrace-on>>
+unset ILX_FORTEST ILX_PGPASS ILX_SEC_PATH
 
 # Seed base curies in both databases, as &ilx-setup-4-host does via
 # docker-run-ilx-curies; the web and pytest sections expand curies
@@ -7688,11 +7840,12 @@ docker-run-ilx-test-local "${config_dir}" "${_test_repo}" "${sections[@]}"
 # the real test configuration for &setup-podman-test: stage
 # the profile (alias values), make a bridge-valued -host
 # copy of config/ for the nested container, then bring up
-# the test sidecars. Called
+# the test helper containers. Called
 # from auto-test-setup-function (the stub in
 # &setup-podman-test) between &setup-podman-1 and
 # &setup-podman-2, so the -host profile is in place when
-# &ilx-setup-0b-orch tangles config.org and the sidecars
+# &ilx-setup-0b-orch tangles config.org and the helper
+# containers
 # are up before step 3. Runs from the profile directory
 # (scratch/), sourced by the driver, so its exports are
 # visible to &setup-podman-2.
@@ -7700,6 +7853,9 @@ docker-run-ilx-test-local "${config_dir}" "${_test_repo}" "${sections[@]}"
 #+begin_src bash :tangle ./bin/auto-test-setup.sh :mkdirp yes :noweb yes
 set -e
 <<&ilx-emacs-helpers>>
+# the -host copy; &ilx-setup-0b-orch keeps
+# config_profile_host unless already set, so this sticks
+config_profile_host=./test-host/test
 <<&stage-test-fills>>
 stage_test_fills config.org
 # the canonical profile holds the network-alias values
@@ -7707,9 +7863,11 @@ stage_test_fills config.org
 ilx_emacs_tangle config.org
 # generate test secrets for the profile
 cp "${dockerfiles_dir}/bin/gen-test-secrets.py" test/config/gen-test-secrets.py
-docker run --rm --user "${UID}:${UID}" -e HOME=/tmp -v "${dockerfiles_dir}/${workdir}/test/config:/config" -e SECRETS_FILE=/config/secrets-interlex.sxpr --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
+<<&test-password>>
+test_passwords "${dockerfiles_dir}/${workdir}/.test-passwords" postgres interlex-admin interlex-user elasticsearch
+docker run --rm --user "${UID}:${UID}" -e HOME=/tmp -v "${dockerfiles_dir}/${workdir}/test/config:/config" -v "${dockerfiles_dir}/${workdir}/.test-passwords:/test-passwords:ro" -e SECRETS_FILE=/config/secrets-interlex.sxpr -e TEST_PASSWORDS_FILE=/test-passwords --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
 # the -host side (inside the nested container) reaches the
-# outer docker's sidecars on distinct host ports via
+# outer docker's helper containers on distinct host ports via
 # host.containers.internal. Make it by copying config.org,
 # editing the host/ports, and retangling; &ilx-setup-2-orch
 # transfers it for the nested container.
@@ -7725,23 +7883,24 @@ ilx_emacs_tangle test-host/config.org
 # the host tangle left the placeholder secrets; use the
 # generated ones (the nested container copies them into
 # .config/orthauth/ on first boot)
-cp test/config/secrets-interlex.sxpr test-host/test/config/secrets-interlex.sxpr
-# &ilx-setup-0b-orch keeps this unless already set; the
-# sourced &auto-test-setup runs before it, so this sticks
-config_profile_host=./test-host/test
-# fill the interlex-user password in both copies' pgpass
-# (resolve from ./config.org directly: the driver already
-# cd'd into the profile directory)
-test_pg_password=$(ilx_emacs_ref ./config.org '&cfg-test-pg-password')
-[ -n "${test_pg_password}" ] || { echo "could not resolve &cfg-test-pg-password" >&2; exit 1; }
-sed -i "s/interlex-user:TODO/interlex-user:${test_pg_password}/" test/config/.pgpass-interlex test-host/test/config/.pgpass-interlex
-# bring up the test sidecars on the orchestrator's docker,
+cp test/config/secrets-interlex.sxpr ${config_profile_host}/config/secrets-interlex.sxpr
+# gen-test-secrets.py fills the -host copy's pgpass
+# files from the same password file (the generated
+# secrets were copied over above)
+cp "${dockerfiles_dir}/bin/gen-test-secrets.py" ${config_profile_host}/config/gen-test-secrets.py
+docker run --rm --user "${UID}:${UID}" -e HOME=/tmp -v "${dockerfiles_dir}/${workdir}/test-host/test/config:/config" -v "${dockerfiles_dir}/${workdir}/.test-passwords:/test-passwords:ro" -e SECRETS_FILE=/config/secrets-interlex.sxpr -e TEST_PASSWORDS_FILE=/test-passwords --entrypoint /usr/bin/python tgbugs/musl:interlex /config/gen-test-secrets.py
+<<&xtrace-off>>
+_es_password=$(sed -n 's/^elasticsearch=//p' "${dockerfiles_dir}/${workdir}/.test-passwords")
+[ -n "${_es_password}" ] || { echo "could not read elasticsearch password from ${dockerfiles_dir}/${workdir}/.test-passwords" >&2; exit 1; }
+# bring up the test helper containers on the orchestrator's
+# docker,
 # using the shared &test-sidecars block (placed here by
 # &podman-test-script). _publish exposes postgres/ES on
 # distinct host ports (${_pg_port:-15432} / ${_es_port:-19200})
 # so host-side containers can reach them via
 # host.containers.internal
-_test_network=${_test_network:-} _pgpass_test="${dockerfiles_dir}/${workdir}/test/config/.pgpass-test" _postgres_setup="${_dockerfiles_dir}/bin/interlex-postgres-setup.sh" _publish=1 _fresh=1 ./test-sidecars.sh
+_test_network=${_test_network:-} _pgpass_test="${dockerfiles_dir}/${workdir}/test/config/.pgpass-test" _postgres_setup="${_dockerfiles_dir}/bin/interlex-postgres-setup.sh" _es_password="${_es_password}" _curl_auth="-u elastic:${_es_password}" _publish=1 _fresh=1 ./test-sidecars.sh
+<<&xtrace-on>>
 #+end_src
 
 # test the server, worker, and services containers: stop the
@@ -7868,7 +8027,7 @@ export MSYS_NO_PATHCONV=1  # keep -v host paths literal under Git Bash
 repo=<<&cfg-dev-test-repo()>>
 <<&test-prologue>>
 # host ports for the nested container's server and for the
-# test sidecars; override in the environment if something
+# test helper containers; override in the environment if something
 # collides. The nested container forwards the server's
 # ports on high ports (pasta cannot bind <1024); 8/10-orch
 # curl them.
@@ -8015,11 +8174,12 @@ pgpass_field () {
 
 #+name: &interlex-postgres-setup
 #+begin_src bash :tangle ./bin/interlex-postgres-setup.sh :mkdirp yes :noweb yes :shebang "#!/bin/bash"
-# test-only postgres bootstrap for the ilx-test-postgres sidecar.
+# test-only postgres bootstrap for the ilx-test-postgres
+# helper container.
 # test-only auth posture: local socket is trust (the server only ever
 # runs inside this container, and the runuser probes need it), network
 # clients require scram-sha-256.  data lives in the container's
-# writable layer, so removing the sidecar wipes it -- the harness's
+# writable layer, so removing the helper container wipes it -- the harness's
 # ilx_db_ok gate re-provisions on the next run.
 #
 # pg_ctl is driven directly instead of the OpenRC init script: OpenRC
@@ -8718,37 +8878,14 @@ BASE = 'https://localhost'
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
-def read_conf(path):
-    conf = {}
-    with open(path) as fh:
-        for line in fh:
-            line = line.strip()
-            if line and not line.startswith('#') and '=' in line:
-                key, _, value = line.partition('=')
-                conf[key.strip()] = value.strip()
-    return conf
-
-
-def read_worker_conf(path='/etc/conf.d/interlex-es-index'):
-    try:
-        conf = read_conf(path)
-    except OSError as e:
-        sys.exit(f'cannot read worker config {path}: {e}')
-    for key in ('ES_INDEX', 'ES_HOST'):
-        if key not in conf:
-            sys.exit(f'{key} not set in {path}')
-    conf.setdefault('ES_PORT', '9200')
-    return conf
-
-
-def wait_for_doc(es, iri, pred, what, t0):
+def wait_for_doc(es, iri, pred, what, t0, auth=None):
     # poll GET {es}/_doc/{iri} (the doc _id is the subject IRI) until
     # the indexed document's _source satisfies pred; return None on
     # timeout so the caller can report and move on to the next check
     # instead of aborting the whole run
     for _ in range(30):
         try:
-            resp = requests.get(f'{es}/_doc/{urllib.parse.quote(iri, safe="")}', timeout=5)
+            resp = requests.get(f'{es}/_doc/{urllib.parse.quote(iri, safe="")}', timeout=5, auth=auth)
             if resp.status_code == 200:
                 src = resp.json().get('_source', {})
                 if pred(src):
@@ -8760,7 +8897,7 @@ def wait_for_doc(es, iri, pred, what, t0):
     return None
 
 
-def check_ontology_ingest(username, conf):
+def check_ontology_ingest(username, settings, auth=None):
     """Returns True if the ontology and both terms from it indexed."""
     from interlex.ingest import ingest_path
     # a fresh namespace every run, so each run ingests a new ontology
@@ -8784,15 +8921,16 @@ ex:TestThing a owl:Class ;
 ''')
     ingest_path(fixture, username, commit=True)
     t0 = time.monotonic()
-    es = f"http://{conf['ES_HOST']}:{conf['ES_PORT']}/{conf['ES_INDEX']}"
+    es = (f"{settings['scheme']}://{settings['host']}:"
+          f"{settings['port']}/{settings['index']}")
     ok = True
     ont = wait_for_doc(es, base,
                        lambda src: src.get('type') == 'owl:Ontology',
-                       f"ontology {base!r}", t0)
+                       f"ontology {base!r}", t0, auth=auth)
     if ont is None:
         ok = False
     else:
-        print(f"indexed in ES ({conf['ES_INDEX']}) in {time.monotonic() - t0:.1f}s: "
+        print(f"indexed in ES ({settings['index']}) in {time.monotonic() - t0:.1f}s: "
               f"ontology {ont.get('iri')!r} type {ont.get('type')!r}")
     for iri, label, what in [
             (f'{base}/hasNote', f'Webworker test note {token}',
@@ -8801,11 +8939,11 @@ ex:TestThing a owl:Class ;
              'class')]:
         doc = wait_for_doc(es, iri,
                            lambda src, label=label: src.get('label') == label,
-                           f"{what} {iri!r}", t0)
+                           f"{what} {iri!r}", t0, auth=auth)
         if doc is None:
             ok = False
         else:
-            print(f"indexed in ES ({conf['ES_INDEX']}) in {time.monotonic() - t0:.1f}s: "
+            print(f"indexed in ES ({settings['index']}) in {time.monotonic() - t0:.1f}s: "
                   f"{what} label {doc.get('label')!r} in _source of {doc.get('iri')!r}")
     return ok
 
@@ -8862,12 +9000,12 @@ def post_term(session, username, token, label, etype='owl:Class'):
     return resp.headers.get('Location')
 
 
-def _poll_es(es, query, describe, polls=30, interval=1):
+def _poll_es(es, query, describe, polls=30, interval=1, auth=None):
     """POST query to ES until describe(hits) returns a truthy
     result; return it, or None after polls."""
     for _ in range(polls):
         try:
-            resp = requests.post(f'{es}/_search', json=query, timeout=5)
+            resp = requests.post(f'{es}/_search', json=query, timeout=5, auth=auth)
             result = describe(resp.json()['hits']['hits'])
             if result:
                 return result
@@ -8877,7 +9015,7 @@ def _poll_es(es, query, describe, polls=30, interval=1):
     return None
 
 
-def wait_for_label(es, index, label, t0, polls=30):
+def wait_for_label(es, index, label, t0, polls=30, auth=None):
     """Poll ES until a document carries this label; return True if seen."""
     def describe(hits):
         for hit in hits:
@@ -8885,7 +9023,7 @@ def wait_for_label(es, index, label, t0, polls=30):
                 return hit
         return None
     hit = _poll_es(es, {'query': {'match_phrase': {'label': label}},
-                        'size': 10}, describe, polls=polls, interval=2)
+                        'size': 10}, describe, polls=polls, interval=2, auth=auth)
     if hit:
         print(f"indexed in ES ({index}) "
               f"in {time.monotonic() - t0:.1f}s: "
@@ -8902,8 +9040,14 @@ def _session():
 
 
 def _es_url():
-    conf = read_worker_conf()
-    return f"http://{conf['ES_HOST']}:{conf['ES_PORT']}/{conf['ES_INDEX']}", conf
+    # the worker runs --es-set prod; resolve the same set it
+    # does, credentials included, rather than the conf.d
+    from interlex.config import es_settings
+    settings = es_settings('prod')
+    auth = (settings['username'], settings['password']) if settings['username'] else None
+    url = (f"{settings['scheme']}://{settings['host']}:"
+           f"{settings['port']}/{settings['index']}")
+    return url, settings, auth
 
 
 def main():
@@ -8916,9 +9060,9 @@ def main():
 
     # poll ES until the indexed document's JSON carries the
     # posted label (a hit count alone does not prove that)
-    es, conf = _es_url()
+    es, settings, auth = _es_url()
     t0 = time.monotonic()
-    indexed = wait_for_label(es, conf['ES_INDEX'], label, t0)
+    indexed = wait_for_label(es, settings['index'], label, t0, auth=auth)
     if not indexed:
         # report and continue: an entity-new failure should not
         # prevent the ontology-ingest check from running; the
@@ -8928,7 +9072,7 @@ def main():
     # the ontology ingest is slow; only run it when
     # WEBWORKER_CHECK_INGEST is set (the docker harness sets
     # it; the podman split test leaves it unset)
-    ok = indexed and (check_ontology_ingest(username, conf)
+    ok = indexed and (check_ontology_ingest(username, settings, auth)
                       if os.environ.get('WEBWORKER_CHECK_INGEST') else True)
     sys.exit(0 if ok else 1)
 
@@ -8946,16 +9090,16 @@ def load_main(count):
         post_term(session, username, token, label)
     print(f'posted {count} terms as {username}')
 
-    es, conf = _es_url()
+    es, settings, auth = _es_url()
     # one search on the shared label prefix; require every posted
     # label to appear in the indexed documents
     def describe(hits):
         found = {hit['_source'].get('label') for hit in hits}
         return True if set(labels) <= found else None
     if _poll_es(es, {'query': {'match_phrase': {'label': f'webworker-load-{token_hex}'}},
-                     'size': count + 10}, describe, polls=60):
+                     'size': count + 10}, describe, polls=60, auth=auth):
         print(f'all {count} terms indexed in ES '
-              f'({conf["ES_INDEX"]}) in {time.monotonic() - t0:.1f}s')
+              f'({settings["index"]}) in {time.monotonic() - t0:.1f}s')
         return
     print(f'FAIL: not all {count} terms indexed in ES after POST')
     sys.exit(1)
